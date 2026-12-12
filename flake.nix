@@ -12,8 +12,31 @@
 
   outputs =
     inputs@{ flake-parts, ... }:
+    let
+      devFlakeInputShadowing = import ./nix/dev-flake-input-shadowing.nix {
+        lib = inputs.nixpkgs.lib;
+      };
+    in
     flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [ devFlakeInputShadowing.flakeModule ];
+
       systems = import inputs.systems;
+
+      flake = {
+        lib = {
+          inherit (devFlakeInputShadowing)
+            devFlakeShadowedInputs
+            checkDevFlakeInputShadowing
+            mkDevFlakeInputShadowingCommand
+            mkDevFlakeInputShadowingCheck
+            ;
+        };
+
+        flakeModules = {
+          default = devFlakeInputShadowing.flakeModule;
+          devFlakeInputShadowing = devFlakeInputShadowing.flakeModule;
+        };
+      };
 
       perSystem =
         { pkgs, ... }:
@@ -76,6 +99,8 @@
             meta.description = "Validate, inspect, and graph declarative Markdown plan trees";
           };
 
+          formatter = pkgs.nixfmt-tree;
+
           checks.plans =
             pkgs.runCommand "declarative-plans-tests"
               {
@@ -100,6 +125,12 @@
                 bb -cp "${plansClasspath}:../scripts:." test
                 touch "$out"
               '';
+
+          checks.dev-flake-input-shadowing-tests = import ./nix/dev-flake-input-shadowing-tests.nix {
+            inherit pkgs devFlakeInputShadowing;
+            lib = pkgs.lib;
+            fixturesRoot = ./tests/fixtures/dev-flake-input-shadowing;
+          };
         };
     };
 }

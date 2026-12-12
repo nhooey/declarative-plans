@@ -5,7 +5,7 @@ Standalone CLI (`plans`) and post-edit hook (`plans-check-hook`) for declarative
 ## Usage
 
 ```bash
-plans [-C <dir>] <check|ready|status|graph> [plan] [--open] [--stale] [--json] [--format mermaid|dot] [--plans <dir>]
+plans [-C <dir>] <check|ready|status|graph|hook> [plan] [--open] [--stale] [--json] [--format mermaid|dot] [--plans <dir>]
 ```
 
 When `--plans` is omitted, `plans` resolves `Plan root:` from `<dir>/.agents/skills/software-design-declarative-plan-graph.preferences.md` (if present) before falling back to `<dir>/plans`.

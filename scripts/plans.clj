@@ -14,6 +14,7 @@
     [-C <dir>] ready  [plan] [--plans <dir>] [--json]
     [-C <dir>] status [plan] [--open] [--stale] [--plans <dir>] [--json]
     [-C <dir>] graph  [plan] [--plans <dir>] [--format mermaid|dot]
+    hook              PostToolUse hook reading JSON from stdin
 
   Everything above `;; The shell` is pure: it takes values and returns new ones."
   (:require [babashka.cli :as cli]
@@ -43,10 +44,12 @@
 (def sha-re #"^[0-9a-fA-F]{7,40}$")
 (def index-prefix-re #"^(\d+)\s+(.*)$")
 (def default-plans-dir "plans")
+(def hook-skill "software-design-declarative-plan-graph")
+(def session-id-re #"^[A-Za-z0-9_-]{1,128}$")
 (def preferences-relpath ".agents/skills/software-design-declarative-plan-graph.preferences.md")
 (def plan-root-pref-re #"^[-*\s]*[Pp]lan root:\s*`?([^`\s]+)")
 (def usage-line
-  "usage: plans [-C <dir>] <check|ready|status|graph> [plan] [--open] [--stale] [--json] [--format mermaid|dot] [--plans <dir>]")
+  "usage: plans [-C <dir>] <check|ready|status|graph|hook> [plan] [--open] [--stale] [--json] [--format mermaid|dot] [--plans <dir>]")
 
 (defn parse-plan-root-preference
   "Parse the last `Plan root:` entry from preferences Markdown text, normalizing leading `./` and trailing `/`."
@@ -68,19 +71,19 @@
   (and (string? v) (not (str/blank? v))))
 
 (defn coerce-yaml-scalar
-  "Coerce a parsed YAML scalar to a string (preserving ISO-8601 for parsed dates)."
+  "Coerce a parsed YAML string or Date to a string (preserving ISO-8601 for parsed dates).
+  Non-string values such as maps, vectors, booleans, and numbers are left uncoerced for schema validation."
   [v]
   (cond
     (string? v) v
     (instance? Date v) (.toString (.toInstant ^Date v))
-    (nil? v) ""
-    :else (str v)))
+    :else v))
 
 (defn coerce-yaml-vector [v]
   (cond
     (sequential? v) (vec v)
     (nil? v) []
-    :else [v]))
+    :else v))
 
 (def yaml-transformer
   (mt/transformer {:name :yaml}))
@@ -95,9 +98,17 @@
    [:string {:decode/yaml coerce-yaml-scalar}]
    [:re {:error/message "must be lower-case letters, digits, and dashes"} id-re]])
 
+(defn coerce-yaml-sha
+  "Coerce a parsed YAML git SHA (string or all-digit integer) to a string."
+  [v]
+  (cond
+    (string? v) v
+    (integer? v) (str v)
+    :else v))
+
 (def GitCommitSha
   [:and
-   [:string {:decode/yaml coerce-yaml-scalar}]
+   [:string {:decode/yaml coerce-yaml-sha}]
    [:re {:error/message "must be a 7-40 character hexadecimal git commit SHA"} sha-re]])
 
 (def StringList
@@ -296,7 +307,7 @@
 (defn node-touches [node]
   (let [v (get-in node [:meta "touches"])]
     (if (sequential? v)
-      (vec (remove str/blank? v))
+      (vec (filter non-blank-string? v))
       [])))
 
 (defn reserved-doc-has-state?
@@ -361,8 +372,12 @@
                                          "reserved-doc-frontmatter"
                                          "non-node document cannot declare frontmatter `state:`; move state to a plan node or remove the frontmatter"
                                          {:where relpath :plan plan})))
-                                    reserved-docs)]
-    [(into {} (map (juxt :id identity)) nodes)
+                                    reserved-docs)
+        graph-map (into {}
+                        (map (fn [[nid grp]]
+                               [nid (first (sort-by :where grp))]))
+                        (group-by :id nodes))]
+    [(with-meta graph-map {::all-nodes (vec (sort-by :where nodes))})
      (vec (concat file-problems duplicates stray-problems reserved-doc-problems))]))
 
 ;; Checking (Malli schema + body + plan-scoped links + lifecycle + loom cycles + directories-first)
@@ -372,7 +387,7 @@
   [node k]
   (let [v (get-in node [:meta k])]
     (cond
-      (sequential? v) (vec (remove str/blank? v))
+      (sequential? v) (vec (filter non-blank-string? v))
       (non-blank-string? v) [v]
       :else [])))
 
@@ -489,8 +504,10 @@
   "Build a `loom.graph/digraph` where `node-id -> target-id` represents `needs`."
   [graph]
   (let [node-ids (sort (keys graph))
-        edges (for [node-id node-ids
-                    target-id (resolved-links (get graph node-id) "needs")
+        all-nodes (or (::all-nodes (meta graph)) (vals graph))
+        edges (for [node all-nodes
+                    :let [node-id (:id node)]
+                    target-id (resolved-links node "needs")
                     :when (and (contains? graph target-id) (not= node-id target-id))]
                 [node-id target-id])]
     (apply lg/digraph (concat node-ids edges))))
@@ -545,7 +562,7 @@
   "Return the parsed leading numeric index of `name`, or nil."
   [name]
   (when-let [[_ num _] (re-matches index-prefix-re name)]
-    (Long/parseLong num)))
+    (bigint num)))
 
 (defn ancestor-dirs
   "Return directory entry records for each nested directory ancestor of `relpath`."
@@ -599,7 +616,7 @@
 (defn select-nodes
   "Return nodes matching `plan-filter`, or all nodes when `plan-filter` is nil."
   [graph plan-filter]
-  (let [all-nodes (sort-by :where (vals graph))]
+  (let [all-nodes (sort-by :where (or (::all-nodes (meta graph)) (vals graph)))]
     (if plan-filter
       (filterv #(= plan-filter (:plan %)) all-nodes)
       (vec all-nodes))))
@@ -773,8 +790,8 @@
   "Order leading-index names (`01 ...`) numerically before unindexed names, then alphabetically."
   [name]
   (if-let [[_ num rest-name] (re-matches index-prefix-re name)]
-    [0 (Long/parseLong num) (str/lower-case rest-name)]
-    [1 0 (str/lower-case name)]))
+    [0 (bigint num) (str/lower-case rest-name)]
+    [1 0N (str/lower-case name)]))
 
 (defn entry-deps
   "Set of sibling entry names that `entry` depends on via `needs`."
@@ -1067,6 +1084,118 @@
                             edges)]
         (str (str/join "\n" (concat ["flowchart TD"] body-lines edge-lines)) "\n")))))
 
+;; PostToolUse hook (`plans hook`)
+
+(defn hook-non-node-path?
+  "Return true when `rest-path` is an exempted non-node document (`README.md`, `<plan>/**/_*-decisions.md`, or `<plan>/**/_data/**`)."
+  [rest-path]
+  (let [parts (str/split (str/replace (str rest-path) "\\" "/") #"/")]
+    (or (readme-file? rest-path)
+        (data-path? rest-path)
+        (and (> (count parts) 1) (decisions-file? rest-path)))))
+
+(defn hook-extract-explicit-id
+  "Extract an explicit frontmatter `id` from raw Markdown text, or return nil."
+  [text]
+  (let [[block _ fm-problems] (split-frontmatter text)]
+    (when (and block (empty? fm-problems))
+      (let [[doc yaml-problems] (parse-yaml-block block)
+            id (when (and (empty? yaml-problems) (map? doc))
+                 (get doc "id"))]
+        (when (non-blank-string? id)
+          id)))))
+
+(defn hook-derive-full-id
+  "Derive canonical `<plan>/<slug>` ID from `rest-path` and optional explicit `node-id`."
+  ([rest-path] (hook-derive-full-id rest-path nil))
+  ([rest-path node-id]
+   (let [parts (str/split (str/replace (str rest-path) "\\" "/") #"/")
+         stem (fs/strip-ext (fs/file-name rest-path))
+         slug (or node-id (derive-node-slug rest-path stem))]
+     (if (> (count parts) 1)
+       (str (first parts) "/" slug)
+       slug))))
+
+(defn resolve-hook-target
+  "Resolve `{:root <project-root> :folder <plan-root> :rest <rel-path>}` for a PostToolUse `file-path`, or nil.
+  Anchors against `project-dir` when `file-path` is under `<project-dir>/<folder>/`, and otherwise falls back
+  to shortest-suffix matching on `/<folder>/` so ancestor directories sharing the plan root name do not mis-match."
+  [file-path folder project-dir cwd]
+  (when (and (non-blank-string? file-path) (str/ends-with? file-path ".md"))
+    (let [norm-path (str/replace file-path "\\" "/")
+          norm-cwd (str/replace (str/replace (str (or cwd "")) "\\" "/") #"/+$" "")
+          abs-path (if (str/starts-with? norm-path "/")
+                     norm-path
+                     (str norm-cwd "/" norm-path))
+          norm-folder (-> (or folder default-plans-dir)
+                          (str/replace "\\" "/")
+                          (str/replace #"/+$" "")
+                          (str/replace #"^\./" ""))
+          norm-proj (when (non-blank-string? project-dir)
+                      (-> project-dir
+                          (str/replace "\\" "/")
+                          (str/replace #"/+$" "")))
+          anchored-prefix (when (non-blank-string? norm-proj)
+                            (str norm-proj "/" norm-folder "/"))]
+      (when (non-blank-string? norm-folder)
+        (if (and anchored-prefix (str/starts-with? abs-path anchored-prefix))
+          (let [rest-path (subs abs-path (count anchored-prefix))]
+            (when (non-blank-string? rest-path)
+              {:root norm-proj :folder norm-folder :rest rest-path}))
+          (let [needle (str "/" norm-folder "/")]
+            (when-let [idx (str/last-index-of abs-path needle)]
+              (let [root (subs abs-path 0 idx)
+                    rest-path (subs abs-path (+ idx (count needle)))]
+                (when (non-blank-string? rest-path)
+                  {:root root :folder norm-folder :rest rest-path})))))))))
+
+(defn hook-names-file?
+  "Whether a structured finding is about the node at `rest-path` (by exact `:where` or `:nodes` membership)."
+  ([finding rest-path] (hook-names-file? finding rest-path nil))
+  ([finding rest-path node-id]
+   (let [fid (hook-derive-full-id rest-path node-id)]
+     (or (= rest-path (:where finding))
+         (boolean (some #(= fid %) (:nodes finding)))))))
+
+(defn hook-choose
+  "The findings to report: the written file's own, and the others not yet reported, if it has none."
+  ([findings rest-path reported] (hook-choose findings rest-path reported nil))
+  ([findings rest-path reported node-id]
+   (let [own (->> findings
+                  (filter #(hook-names-file? % rest-path node-id))
+                  (mapv format-problem))
+         others (if (seq own)
+                  []
+                  (->> findings
+                       (remove #(hook-names-file? % rest-path node-id))
+                       (map format-problem)
+                       (remove #(contains? reported %))
+                       vec))]
+     [own others])))
+
+(defn hook-remembered
+  "What counts as reported after this write: only findings still standing, so one that returns is shown again."
+  [findings reported shown]
+  (let [standing (map format-problem findings)
+        shown-set (set shown)]
+    (set (filter #(or (contains? reported %) (contains? shown-set %)) standing))))
+
+(defn hook-message [folder rest-path own others]
+  (when (or (seq own) (seq others))
+    (str/join
+     "\n"
+     (concat
+      [(str "Plans check (`" hook-skill "`) after writing " folder "/" rest-path ", which the edit leaves inconsistent:")]
+      (map #(str "- " %) own)
+      (when (seq others) [(str "Elsewhere in " folder "/:")])
+      (map #(str "- " %) others)
+      ["The edit went ahead. Fix these, or carry on if later nodes will; once the graph is done, run `plans check`."]))))
+
+(defn hook-output [text]
+  (when text
+    {:hookSpecificOutput {:hookEventName "PostToolUse"
+                          :additionalContext text}}))
+
 ;; CLI argument parsing with babashka.cli
 
 (def cli-spec
@@ -1135,8 +1264,11 @@
             (nil? cmd)
             {:error usage-line}
 
-            (not (contains? #{"check" "ready" "status" "graph"} cmd))
+            (not (contains? #{"check" "ready" "status" "graph" "hook"} cmd))
             {:error (str "unknown command: " cmd)}
+
+            (and (= "hook" cmd) plan-filter)
+            {:error (str "unexpected argument: " plan-filter)}
 
             (seq extra)
             {:error (str "unexpected argument: " (first extra))}
@@ -1248,14 +1380,29 @@
               {:observed-commit sha :commits commits}))
           {:observed-commit sha :error (str/trim (or (:err res) "git log failed"))})))))
 
+(defn resolve-git-root
+  "Resolve the git repository top-level directory containing `dir`, or nil if not inside a git work tree."
+  [dir]
+  (when (and dir (fs/directory? dir))
+    (let [res (p/shell {:out :string :err :string :continue true}
+                       "git" "-C" (str dir) "rev-parse" "--show-toplevel")]
+      (when (zero? (:exit res))
+        (let [top (str/trim (or (:out res) ""))]
+          (when (non-blank-string? top)
+            (fs/canonicalize top)))))))
+
 (defn compute-staleness
   "Compute `{node-id stale-info}` for all selected nodes when `--stale` is requested."
   ([root graph plan-filter]
    (compute-staleness root graph plan-filter nil))
   ([root graph plan-filter working-dir]
-   (let [repo-dir (if working-dir
-                    (fs/canonicalize working-dir)
-                    (or (fs/parent (fs/canonicalize root)) root))
+   (let [canon-root (fs/canonicalize root)
+         repo-dir (or (when working-dir
+                        (let [canon-wd (fs/canonicalize working-dir)]
+                          (or (resolve-git-root canon-wd) canon-wd)))
+                      (resolve-git-root canon-root)
+                      (fs/parent canon-root)
+                      canon-root)
          nodes (select-nodes graph plan-filter)]
      (into {}
            (keep (fn [n]
@@ -1319,6 +1466,70 @@
       (fs/path working-dir p)
       p)))
 
+(defn hook-reported-path [data-dir session]
+  (when (and (non-blank-string? data-dir)
+             (string? session)
+             (re-matches session-id-re session))
+    (fs/path data-dir "plans-check" session)))
+
+(defn read-hook-reported [path]
+  (if (and path (fs/regular-file? path))
+    (try
+      (->> (slurp (str path)) str/split-lines (remove str/blank?) set)
+      (catch Exception _ #{}))
+    #{}))
+
+(defn write-hook-reported [path reported]
+  (when path
+    (try
+      (fs/create-dirs (fs/parent path))
+      (spit (str path) (str/join "" (map #(str % "\n") (sort reported))))
+      (catch Exception _ nil))))
+
+(defn resolve-hook-folder
+  "Resolve the configured plan root folder from user then project preferences, defaulting to `plans`."
+  [home-dir project-dir]
+  (let [pref-for (fn [dir]
+                   (when (non-blank-string? dir)
+                     (let [p (fs/path dir preferences-relpath)]
+                       (when (fs/regular-file? p)
+                         (parse-plan-root-preference (slurp (str p)))))))]
+    (or (pref-for project-dir)
+        (pref-for home-dir)
+        default-plans-dir)))
+
+(defn run-hook
+  "Execute the PostToolUse hook reading JSON from `*in*`. Always returns exit code 0."
+  ([] (run-hook {}))
+  ([{:keys [home project-dir plugin-data cwd]
+     :or {home (System/getenv "HOME")
+          project-dir (System/getenv "CLAUDE_PROJECT_DIR")
+          plugin-data (System/getenv "CLAUDE_PLUGIN_DATA")
+          cwd (str (fs/cwd))}}]
+   (try
+     (let [raw-in (slurp *in*)
+           event (if (str/blank? raw-in) {} (json/parse-string raw-in))
+           file-path (when (map? event) (get-in event ["tool_input" "file_path"]))
+           folder (resolve-hook-folder home project-dir)]
+       (when-let [{:keys [root folder rest]} (resolve-hook-target file-path folder project-dir cwd)]
+         (let [plans-root (fs/path root folder)]
+           (when (and (fs/directory? plans-root) (not (hook-non-node-path? rest)))
+             (let [node-path (fs/path plans-root rest)
+                   [graph load-problems] (build (read-plan plans-root))
+                   findings (into load-problems (check graph))
+                   node-id (when (fs/regular-file? node-path)
+                             (hook-extract-explicit-id (slurp (str node-path))))
+                   store (hook-reported-path plugin-data (get event "session_id"))
+                   reported (read-hook-reported store)
+                   [own others] (hook-choose findings rest reported node-id)
+                   after (hook-remembered findings reported (into own others))]
+               (when (not= after reported)
+                 (write-hook-reported store after))
+               (when-let [result (hook-output (hook-message folder rest own others))]
+                 (println (json/generate-string result))))))))
+     (catch Exception _ nil))
+   0))
+
 (defn -main [& argv]
   (let [parsed (parse-args argv)]
     (cond
@@ -1329,6 +1540,9 @@
       (:error parsed)
       (do (binding [*out* *err*] (println (str "error: " (:error parsed))))
           2)
+
+      (= "hook" (:command parsed))
+      (run-hook)
 
       :else
       (let [{working-dir :dir dir-error :error} (resolve-working-dir (:dirs parsed))]

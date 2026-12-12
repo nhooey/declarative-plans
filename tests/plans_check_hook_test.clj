@@ -4,57 +4,74 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
-            [plans-check-hook :as hook]))
-
-(def hook-script
-  (str (fs/canonicalize "../scripts/plans-check-hook.sh")))
+            [plans :as plans]))
 
 (def missing-finding {:where "p/a.md" :code "missing-link" :message "`needs` names `gone`, which has no node"})
 (def other-finding {:where "p/b.md" :code "schema" :message "`state`: missing required key"})
 
 (deftest choice-logic
   (is (= [["p/a.md: `needs` names `gone`, which has no node"] []]
-         (hook/choose [missing-finding other-finding] "p/a.md" #{})))
+         (plans/hook-choose [missing-finding other-finding] "p/a.md" #{})))
   (let [later {:where "p/c.md" :code "missing-title" :message "missing `# Title` heading"}]
     (is (= [[] ["p/c.md: missing `# Title` heading"]]
-           (hook/choose [other-finding later] "p/a.md" #{(hook/format-finding other-finding)}))))
+           (plans/hook-choose [other-finding later] "p/a.md" #{(plans/format-problem other-finding)}))))
   (let [cycle {:code "cycle" :nodes ["gating/a" "gating/b"] :message "`needs` cycle: a → b → a"}]
-    (is (true? (hook/names-file cycle "gating/b.md")))
-    (is (false? (hook/names-file cycle "p/b.md")))
-    (is (false? (hook/names-file {:where "p/ab.md" :message "bad"} "p/a.md"))))
-  (is (= #{(hook/format-finding other-finding)}
-         (hook/remembered [other-finding]
-                          #{(hook/format-finding missing-finding) (hook/format-finding other-finding)}
-                          [])))
+    (is (true? (plans/hook-names-file? cycle "gating/b.md")))
+    (is (false? (plans/hook-names-file? cycle "p/b.md")))
+    (is (false? (plans/hook-names-file? {:where "p/ab.md" :message "bad"} "p/a.md"))))
+  (is (= #{(plans/format-problem other-finding)}
+         (plans/hook-remembered [other-finding]
+                                #{(plans/format-problem missing-finding) (plans/format-problem other-finding)}
+                                [])))
   (is (= "custom-id"
-         (hook/extract-explicit-id "---\nid: custom-id\nstate: proposed\n---\n")))
-  (is (true? (hook/readme-file? "readme.md")))
-  (is (true? (hook/readme-file? "some-plan/README.md")))
-  (is (true? (hook/readme-file? "some-plan/01 Domain/ReadMe.MD")))
-  (is (false? (hook/readme-file? "some-plan/01 Goal.md")))
-  (is (true? (hook/decisions-file? "some-plan/_1-decisions.md")))
-  (is (true? (hook/decisions-file? "some-plan/01 Domain/_2-Decisions.md")))
-  (is (false? (hook/decisions-file? "some-plan/decisions.md")))
-  (is (true? (hook/data-path? "some-plan/_data/inventory.md")))
-  (is (true? (hook/data-path? "some-plan/01 Domain/_data/sub/notes.md")))
-  (is (true? (hook/data-path? "some-plan/data/raw.md")))
-  (is (not (hook/data-path? "some-plan/data.md")))
-  (is (not (hook/data-path? "data/node.md")))
-  (is (true? (hook/non-node-path? "README.md")))
-  (is (true? (hook/non-node-path? "some-plan/_1-decisions.md")))
-  (is (true? (hook/non-node-path? "some-plan/_data/snapshot.md")))
-  (is (false? (hook/non-node-path? "some-plan/_0-overview.md")))
-  (is (false? (hook/non-node-path? "_1-decisions.md")))
-  (is (= "p/goal" (hook/derive-full-id "p/_0-overview.md")))
-  (is (= "p/goal" (hook/derive-full-id "p/goal.md")))
-  (is (= "p/standalone-plans-cli-goal" (hook/derive-full-id "p/01 Standalone plans CLI/_0-overview.md")))
-  (is (= "p/a-b-goal" (hook/derive-full-id "p/a/b/_0-overview.md")))
-  (is (= "p/custom-goal" (hook/derive-full-id "p/01 Core/_0-overview.md" "custom-goal")))
+         (plans/hook-extract-explicit-id "---\nid: custom-id\nstate: proposed\n---\n")))
+  (is (true? (plans/readme-file? "readme.md")))
+  (is (true? (plans/readme-file? "some-plan/README.md")))
+  (is (true? (plans/readme-file? "some-plan/01 Domain/ReadMe.MD")))
+  (is (false? (plans/readme-file? "some-plan/01 Goal.md")))
+  (is (true? (plans/decisions-file? "some-plan/_1-decisions.md")))
+  (is (true? (plans/decisions-file? "some-plan/01 Domain/_2-Decisions.md")))
+  (is (false? (plans/decisions-file? "some-plan/decisions.md")))
+  (is (true? (plans/data-path? "some-plan/_data/inventory.md")))
+  (is (true? (plans/data-path? "some-plan/01 Domain/_data/sub/notes.md")))
+  (is (true? (plans/data-path? "some-plan/data/raw.md")))
+  (is (not (plans/data-path? "some-plan/data.md")))
+  (is (not (plans/data-path? "data/node.md")))
+  (is (true? (plans/hook-non-node-path? "README.md")))
+  (is (true? (plans/hook-non-node-path? "some-plan/_1-decisions.md")))
+  (is (true? (plans/hook-non-node-path? "some-plan/_data/snapshot.md")))
+  (is (false? (plans/hook-non-node-path? "some-plan/_0-overview.md")))
+  (is (false? (plans/hook-non-node-path? "_1-decisions.md")))
+  (is (= "p/goal" (plans/hook-derive-full-id "p/_0-overview.md")))
+  (is (= "p/goal" (plans/hook-derive-full-id "p/goal.md")))
+  (is (= "p/standalone-plans-cli-goal" (plans/hook-derive-full-id "p/01 Standalone plans CLI/_0-overview.md")))
+  (is (= "p/a-b-goal" (plans/hook-derive-full-id "p/a/b/_0-overview.md")))
+  (is (= "p/custom-goal" (plans/hook-derive-full-id "p/01 Core/_0-overview.md" "custom-goal")))
   (let [overview-cycle {:code "cycle"
                         :nodes ["p/goal" "p/core-goal"]
                         :message "`needs` cycle: goal → core-goal → goal"}]
-    (is (true? (hook/names-file overview-cycle "p/_0-overview.md")))
-    (is (true? (hook/names-file overview-cycle "p/01 Core/_0-overview.md")))))
+    (is (true? (plans/hook-names-file? overview-cycle "p/_0-overview.md")))
+    (is (true? (plans/hook-names-file? overview-cycle "p/01 Core/_0-overview.md")))))
+
+(deftest resolve-hook-target-anchoring-and-shortest-suffix
+  ;; Anchored against CLAUDE_PROJECT_DIR
+  (is (= {:root "/tmp/plans/repo" :folder "plans" :rest "p1/node.md"}
+         (plans/resolve-hook-target "/tmp/plans/repo/plans/p1/node.md" "plans" "/tmp/plans/repo" "/tmp")))
+  ;; Plan named `plans` inside `plans/` anchored against CLAUDE_PROJECT_DIR
+  (is (= {:root "/tmp/repo" :folder "plans" :rest "plans/node.md"}
+         (plans/resolve-hook-target "/tmp/repo/plans/plans/node.md" "plans" "/tmp/repo" "/tmp")))
+  ;; Ancestor directory sharing the plan root name without CLAUDE_PROJECT_DIR uses shortest-suffix match
+  (is (= {:root "/tmp/plans/repo" :folder "plans" :rest "p1/node.md"}
+         (plans/resolve-hook-target "/tmp/plans/repo/plans/p1/node.md" "plans" nil "/tmp")))
+  ;; Nested custom plan root with ancestor sharing name
+  (is (= {:root "/tmp/agents/plans/repo" :folder "agents/plans" :rest "p1/node.md"}
+         (plans/resolve-hook-target "/tmp/agents/plans/repo/agents/plans/p1/node.md" "agents/plans" nil "/tmp")))
+  ;; Relative file_path resolved against cwd
+  (is (= {:root "/tmp/repo" :folder "plans" :rest "p1/node.md"}
+         (plans/resolve-hook-target "plans/p1/node.md" "plans" "/tmp/repo" "/tmp/repo")))
+  ;; Non-markdown or outside plan root returns nil
+  (is (nil? (plans/resolve-hook-target "/tmp/repo/plans/p1/node.clj" "plans" "/tmp/repo" "/tmp")))
+  (is (nil? (plans/resolve-hook-target "/tmp/repo/docs/notes.md" "plans" "/tmp/repo" "/tmp"))))
 
 (defn- with-e2e [f]
   (let [tmp (fs/canonicalize (fs/create-temp-dir {:prefix "plans-hook-test-"}))
@@ -79,26 +96,25 @@
                "---\n\n# Node\n\n## Desired state\n\nInvariant.\n"))
     path))
 
-(defn- run-hook [{:keys [home data project]} path & {:keys [session tool path-env]
-                                                    :or {session "s1" tool "Write" path-env (System/getenv "PATH")}}]
+(defn- run-hook [{:keys [home data project]} path & {:keys [session tool include-project?]
+                                                    :or {session "s1" tool "Write" include-project? true}}]
   (let [event {:session_id session
                :hook_event_name "PostToolUse"
                :tool_name tool
                :tool_input {:file_path (str path) :content "x"}}
-        env (cond-> {"PATH" path-env
-                     "HOME" (str home)
-                     "CLAUDE_PLUGIN_DATA" (str data)
-                     "CLAUDE_PROJECT_DIR" (str project)}
-              (System/getenv "PLANS_BIN")
-              (assoc "PLANS_BIN" (System/getenv "PLANS_BIN")))
-        res (p/shell {:in (json/generate-string event)
-                      :out :string
-                      :err :string
-                      :env env}
-                     "bash" hook-script)]
-    (is (= 0 (:exit res)))
-    (is (= "" (:err res)))
-    (:out res)))
+        in-rdr (java.io.StringReader. (json/generate-string event))
+        out (java.io.StringWriter.)
+        err (java.io.StringWriter.)
+        code (binding [*in* in-rdr
+                       *out* out
+                       *err* err]
+               (plans/run-hook {:home (str home)
+                                :project-dir (when include-project? (str project))
+                                :plugin-data (str data)
+                                :cwd (str project)}))]
+    (is (= 0 code))
+    (is (= "" (str err)))
+    (str out)))
 
 (defn- hook-context [out]
   (let [parsed (json/parse-string out true)
@@ -120,27 +136,21 @@
       (let [path (write-raw-node plans "p/01 Core/child.md" {"needs" "[parent]"})]
         (is (= "" (run-hook env path))))))
   (with-e2e
-    (fn [{:keys [tmp project plans] :as env}]
-      (let [stub (fs/path tmp "bin")
-            marker (fs/path tmp "ran")]
-        (fs/create-dirs stub)
-        (spit (str (fs/path stub "bb")) (str "#!/bin/sh\ntouch " marker "\n"))
-        (fs/set-posix-file-permissions (fs/path stub "bb") "rwxr-xr-x")
-        (write-raw-node plans "p/child.md" {"needs" "[nowhere]"})
-        (doseq [outside [(fs/path project "docs" "notes.md")
-                         (fs/path project "plans.clj")]]
-          (is (= "" (run-hook env outside :path-env (str stub)))))
-        (is (not (fs/exists? marker)))
-        (doseq [ignored [(fs/path plans "readme.md")
-                         (fs/path plans "README.md")
-                         (fs/path plans "some-plan" "readme.md")
-                         (fs/path plans "some-plan" "01 Domain" "readme.md")
-                         (fs/path plans "some-plan" "_1-decisions.md")
-                         (fs/path plans "some-plan" "01 Domain" "_2-decisions.md")
-                         (fs/path plans "some-plan" "_data" "raw.md")
-                         (fs/path plans "some-plan" "01 Domain" "data" "legacy.md")]]
-          (is (= "" (run-hook env ignored))))
-        (is (not= "" (run-hook env (fs/path plans "p" "child.md")))))))
+    (fn [{:keys [project plans] :as env}]
+      (write-raw-node plans "p/child.md" {"needs" "[nowhere]"})
+      (doseq [outside [(fs/path project "docs" "notes.md")
+                       (fs/path project "plans.clj")]]
+        (is (= "" (run-hook env outside))))
+      (doseq [ignored [(fs/path plans "readme.md")
+                       (fs/path plans "README.md")
+                       (fs/path plans "some-plan" "readme.md")
+                       (fs/path plans "some-plan" "01 Domain" "readme.md")
+                       (fs/path plans "some-plan" "_1-decisions.md")
+                       (fs/path plans "some-plan" "01 Domain" "_2-decisions.md")
+                       (fs/path plans "some-plan" "_data" "raw.md")
+                       (fs/path plans "some-plan" "01 Domain" "data" "legacy.md")]]
+        (is (= "" (run-hook env ignored))))
+      (is (not= "" (run-hook env (fs/path plans "p" "child.md"))))))
   (with-e2e
     (fn [{:keys [plans] :as env}]
       (write-raw-node plans "p/broken.md" {"needs" "[gone]"})
@@ -161,4 +171,42 @@
         (fs/create-dirs custom-plans)
         (let [path (write-raw-node custom-plans "p/x.md" {"needs" "[gone]"})]
           (is (str/includes? (hook-context (run-hook env path)) "docs/plans/p/x.md"))
-          (is (= "" (run-hook env (fs/path project "plans" "p" "y.md")))))))))
+          (is (= "" (run-hook env (fs/path project "plans" "p" "y.md"))))))))
+  ;; Ancestor directory sharing the plan root name (`.../plans/repo/plans/p1/node.md`)
+  (let [tmp (fs/canonicalize (fs/create-temp-dir {:prefix "plans-hook-ancestor-test-"}))
+        home (fs/path tmp "home")
+        data (fs/path tmp "data")
+        project (fs/path tmp "plans" "repo")
+        plans-dir (fs/path project "plans")]
+    (try
+      (fs/create-dirs home)
+      (fs/create-dirs plans-dir)
+      (let [path (write-raw-node plans-dir "p1/node.md" {"needs" "[gone]"})
+            env {:home home :data data :project project}
+            text-with-proj (hook-context (run-hook env path :session "a1" :include-project? true))
+            text-no-proj (hook-context (run-hook env path :session "a2" :include-project? false))]
+        (is (str/includes? text-with-proj "plans/p1/node.md"))
+        (is (str/includes? text-with-proj "p1/node.md: `needs` names `gone`"))
+        (is (str/includes? text-no-proj "plans/p1/node.md"))
+        (is (str/includes? text-no-proj "p1/node.md: `needs` names `gone`"))
+        ;; Packaged `plans-check-hook` subprocess check when PLANS_CHECK_HOOK_BIN is available
+        (when-let [hook-bin (System/getenv "PLANS_CHECK_HOOK_BIN")]
+          (let [event {:session_id "a3"
+                       :hook_event_name "PostToolUse"
+                       :tool_name "Edit"
+                       :tool_input {:file_path (str path) :content "x"}}
+                res (p/shell {:in (json/generate-string event)
+                              :out :string
+                              :err :string
+                              :env {"PATH" (System/getenv "PATH")
+                                    "HOME" (str home)
+                                    "CLAUDE_PLUGIN_DATA" (str data)
+                                    "CLAUDE_PROJECT_DIR" (str project)}}
+                             hook-bin)
+                text-bin (hook-context (:out res))]
+            (is (= 0 (:exit res)))
+            (is (= "" (:err res)))
+            (is (str/includes? text-bin "plans/p1/node.md"))
+            (is (str/includes? text-bin "p1/node.md: `needs` names `gone`")))))
+      (finally
+        (fs/delete-tree tmp)))))

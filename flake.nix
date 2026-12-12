@@ -77,13 +77,8 @@
           # Self-contained post-edit hook wrapper wired to `packages.<system>.plans`.
           plans-check-hook = pkgs.writeShellApplication {
             name = "plans-check-hook";
-            runtimeInputs = [
-              pkgs.babashka
-              plans
-            ];
             text = ''
-              export PLANS_BIN="${pkgs.lib.getExe plans}"
-              exec "${plansScripts}/plans-check-hook.sh" "$@"
+              exec "${pkgs.lib.getExe plans}" hook "$@"
             '';
           };
         in
@@ -113,14 +108,15 @@
                 };
                 nativeBuildInputs = [
                   pkgs.babashka
-                  pkgs.bash
                   pkgs.git
                   plans
+                  plans-check-hook
                 ];
               }
               ''
                 export HOME=$TMPDIR
                 export PLANS_BIN="${pkgs.lib.getExe plans}"
+                export PLANS_CHECK_HOOK_BIN="${pkgs.lib.getExe plans-check-hook}"
                 cd "$src/tests"
                 bb -cp "${plansClasspath}:../scripts:." test
                 touch "$out"

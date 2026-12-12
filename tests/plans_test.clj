@@ -637,3 +637,99 @@
           (is (str/includes? err "warning: p/stale-node.md:"))))
       (finally
         (fs/delete-tree tmp)))))
+
+(deftest nested-plan-root-staleness-resolves-git-toplevel-without-c-flag
+  (let [tmp (fs/create-temp-dir {:prefix "plans-nested-stale-test-"})
+        nested-plans (fs/path tmp "agents" "plans")]
+    (try
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "init" "-q")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "config" "user.email" "test@example.com")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "config" "user.name" "Test")
+      (spit (str (fs/path tmp "tracked.txt")) "v1\n")
+      (spit (str (fs/path tmp "untouched.txt")) "v1\n")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "add" "tracked.txt" "untouched.txt")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "commit" "-q" "-m" "initial")
+      (let [sha (str/trim (:out (p/shell {:dir (str tmp) :out :string} "git" "rev-parse" "--short" "HEAD")))]
+        (spit (str (fs/path tmp "tracked.txt")) "v2\n")
+        (p/shell {:dir (str tmp) :out :string :err :string} "git" "add" "tracked.txt")
+        (p/shell {:dir (str tmp) :out :string :err :string} "git" "commit" "-q" "-m" "modify tracked")
+        (write-node nested-plans "p" "stale-node"
+                    {:state "approved" :observed-commit sha :touches ["tracked.txt"]}
+                    {:sections ["Observed state" "Desired state"]})
+        (write-node nested-plans "p" "fresh-node"
+                    {:state "approved" :observed-commit sha :touches ["untouched.txt"]}
+                    {:sections ["Observed state" "Desired state"]})
+        ;; Direct compute-staleness without working-dir
+        (let [[graph _] (plans/build (plans/read-plan nested-plans))
+              stale-map (plans/compute-staleness nested-plans graph nil)]
+          (is (contains? stale-map "p/stale-node"))
+          (is (not (contains? stale-map "p/fresh-node"))))
+        ;; CLI check --stale without -C
+        (let [[code out err] (run-cmd nested-plans "check" ["--stale"])]
+          (is (= 0 code))
+          (is (= "" out))
+          (is (str/includes? err "warning: p/stale-node.md:"))
+          (is (not (str/includes? err "fresh-node.md"))))
+        ;; CLI status --stale without -C
+        (let [[code out _] (run-cmd nested-plans "status" ["--stale"])]
+          (is (= 0 code))
+          (is (str/includes? out "⚠️ stale (1)"))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(deftest large-numeric-filename-prefixes-do-not-overflow
+  (with-temp-plan
+    (fn [root]
+      (write-node root "p" "123456789012345678902 second-big" {:state "approved"})
+      (write-node root "p" "123456789012345678901 first-big" {:state "approved"})
+      (is (= [0 "" ""] (run-cmd root "check")))
+      (let [[code out err] (run-cmd root "status")]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (< (str/index-of out "first-big") (str/index-of out "second-big"))))
+      (let [[code out err] (run-cmd root "graph")]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/includes? out "n_p_first_big"))
+        (is (str/includes? out "n_p_second_big"))))))
+
+(deftest malformed-yaml-types-in-needs-and-touches-fail-schema
+  (with-temp-plan
+    (fn [root]
+      (let [write-raw (fn [name fm]
+                        (let [p (fs/path root "p" (str name ".md"))]
+                          (fs/create-dirs (fs/parent p))
+                          (spit (str p) (str "---\n" fm "\n---\n\n# Node\n\n## Desired state\n\nInvariant.\n"))))]
+        (write-raw "map-touches" "state: proposed\ntouches: {foo: bar}")
+        (write-raw "bool-needs" "state: proposed\nneeds: true")
+        (write-raw "num-needs" "state: proposed\nneeds: 42")
+        (write-raw "list-map-touches" "state: proposed\ntouches:\n  - {foo: bar}")
+        (write-raw "list-bool-needs" "state: proposed\nneeds:\n  - true")
+        (let [[code out err] (run-cmd root "check" ["--json"])
+              parsed (json/parse-string out true)
+              codes-by-where (update-vals (group-by :where (:errors parsed)) #(set (map :code %)))]
+          (is (= 1 code))
+          (is (= "" err))
+          (is (contains? (get codes-by-where "p/map-touches.md") "schema"))
+          (is (contains? (get codes-by-where "p/bool-needs.md") "schema"))
+          (is (contains? (get codes-by-where "p/num-needs.md") "schema"))
+          (is (contains? (get codes-by-where "p/list-map-touches.md") "schema"))
+          (is (contains? (get codes-by-where "p/list-bool-needs.md") "schema")))))))
+
+(deftest duplicate-node-ids-preserve-earlier-node-diagnostics
+  (with-temp-plan
+    (fn [root]
+      (write-node root "p" "01-first"
+                  {:id "shared" :state "approved" :needs ["nowhere"]}
+                  {:body "## Desired state\n\nMissing H1 title.\n"})
+      (write-node root "p" "02-second"
+                  {:id "shared" :state "approved"}
+                  {:title "Valid second"})
+      (let [[code out err] (run-cmd root "check" ["--json"])
+            parsed (json/parse-string out true)
+            codes-by-where (update-vals (group-by :where (:errors parsed)) #(set (map :code %)))]
+        (is (= 1 code))
+        (is (= "" err))
+        (is (contains? (get codes-by-where "p/02-second.md") "duplicate-id"))
+        (is (contains? (get codes-by-where "p/01-first.md") "missing-title"))
+        (is (contains? (get codes-by-where "p/01-first.md") "missing-link"))))))

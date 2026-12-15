@@ -13,14 +13,51 @@
   outputs =
     inputs@{ flake-parts, ... }:
     let
-      devFlakeInputShadowing = import ./nix/dev-flake-input-shadowing.nix {
+      devFlakeInputShadowing = import ./nix/lib/dev-flake-input-shadowing.nix {
         lib = inputs.nixpkgs.lib;
       };
+
+      mkPlansClasspath =
+        pkgs:
+        pkgs.lib.concatStringsSep ":" [
+          (pkgs.fetchurl {
+            url = "https://repo.clojars.org/metosin/malli/0.20.4/malli-0.20.4.jar";
+            hash = "sha256-iEAXd9gINr9al8uWgi/J3IsYgNiylivRevwL/IvuQ7o=";
+          })
+          (pkgs.fetchurl {
+            url = "https://repo.clojars.org/aysylu/loom/1.0.2/loom-1.0.2.jar";
+            hash = "sha256-SIXsyrt3R7ZhkS99WFr25ANHL/a7dJ0/kfTUTREMkdY=";
+          })
+          (pkgs.fetchurl {
+            url = "https://repo.clojars.org/borkdude/dynaload/0.3.5/dynaload-0.3.5.jar";
+            hash = "sha256-CIfAzbmvzs18SW6iWKMuQ6py52bz8GMuG9D1JFyowkw=";
+          })
+        ];
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
-      imports = [ devFlakeInputShadowing.flakeModule ];
+      imports = [
+        inputs.flake-parts.flakeModules.partitions
+      ];
 
       systems = import inputs.systems;
+
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {
+          _module.args = {
+            inherit devFlakeInputShadowing mkPlansClasspath;
+          };
+          imports = [
+            ./dev/flake-module.nix
+          ];
+        };
+      };
 
       flake = {
         lib = {
@@ -42,24 +79,11 @@
         { pkgs, ... }:
         let
           # Nix-pinned Clojure JARs for the Babashka `plans` CLI and its test suite.
-          plansClasspath = pkgs.lib.concatStringsSep ":" [
-            (pkgs.fetchurl {
-              url = "https://repo.clojars.org/metosin/malli/0.20.4/malli-0.20.4.jar";
-              hash = "sha256-iEAXd9gINr9al8uWgi/J3IsYgNiylivRevwL/IvuQ7o=";
-            })
-            (pkgs.fetchurl {
-              url = "https://repo.clojars.org/aysylu/loom/1.0.2/loom-1.0.2.jar";
-              hash = "sha256-SIXsyrt3R7ZhkS99WFr25ANHL/a7dJ0/kfTUTREMkdY=";
-            })
-            (pkgs.fetchurl {
-              url = "https://repo.clojars.org/borkdude/dynaload/0.3.5/dynaload-0.3.5.jar";
-              hash = "sha256-CIfAzbmvzs18SW6iWKMuQ6py52bz8GMuG9D1JFyowkw=";
-            })
-          ];
+          plansClasspath = mkPlansClasspath pkgs;
 
-          plansScripts = pkgs.lib.fileset.toSource {
-            root = ./scripts;
-            fileset = ./scripts;
+          plansBin = pkgs.lib.fileset.toSource {
+            root = ./bin;
+            fileset = ./bin;
           };
 
           # Nix-wrapped Babashka `plans` CLI with pinned classpath and zero runtime downloads.
@@ -70,7 +94,7 @@
               pkgs.git
             ];
             text = ''
-              exec bb -cp "${plansClasspath}:${plansScripts}" "${plansScripts}/plans.clj" "$@"
+              exec bb -cp "${plansClasspath}:${plansBin}" "${plansBin}/plans.clj" "$@"
             '';
           };
 
@@ -92,40 +116,6 @@
             type = "app";
             program = pkgs.lib.getExe plans;
             meta.description = "Validate, inspect, and graph declarative Markdown plan trees";
-          };
-
-          formatter = pkgs.nixfmt-tree;
-
-          checks.plans =
-            pkgs.runCommand "declarative-plans-tests"
-              {
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./scripts
-                    ./tests
-                  ];
-                };
-                nativeBuildInputs = [
-                  pkgs.babashka
-                  pkgs.git
-                  plans
-                  plans-check-hook
-                ];
-              }
-              ''
-                export HOME=$TMPDIR
-                export PLANS_BIN="${pkgs.lib.getExe plans}"
-                export PLANS_CHECK_HOOK_BIN="${pkgs.lib.getExe plans-check-hook}"
-                cd "$src/tests"
-                bb -cp "${plansClasspath}:../scripts:." test
-                touch "$out"
-              '';
-
-          checks.dev-flake-input-shadowing-tests = import ./nix/dev-flake-input-shadowing-tests.nix {
-            inherit pkgs devFlakeInputShadowing;
-            lib = pkgs.lib;
-            fixturesRoot = ./tests/fixtures/dev-flake-input-shadowing;
           };
         };
     };

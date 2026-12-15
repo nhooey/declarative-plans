@@ -2,3 +2,11 @@ result
 result-*
 .direnv/
 .envrc.local
+
+# Project-scope skill installs reconciled from .agents/skills.yaml.
+# Symlinks into the Nix store, not source; per-project preferences stay tracked.
+/.agents/skills/*
+!/.agents/skills/*.preferences.md
+/.agents/skills.json
+/.claude/skills/
+/.claude/settings.local.json

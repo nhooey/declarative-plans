@@ -1,4 +1,4 @@
-{:paths ["../scripts" "."]
+{:paths ["../../bin" "."]
  :tasks
  {test {:doc "Run the plans CLI and hook tests"
         :requires ([test-runner :as runner])

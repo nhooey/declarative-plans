@@ -54,6 +54,7 @@
             inherit devFlakeInputShadowing mkPlansClasspath;
           };
           imports = [
+            devFlakeInputShadowing.flakeModule
             ./dev/flake-module.nix
           ];
         };

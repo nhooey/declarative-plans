@@ -8,7 +8,6 @@
   imports = [
     inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
-    devFlakeInputShadowing.flakeModule
   ];
 
   perSystem =

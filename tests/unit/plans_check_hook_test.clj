@@ -96,12 +96,12 @@
                "---\n\n# Node\n\n## Desired state\n\nInvariant.\n"))
     path))
 
-(defn- run-hook [{:keys [home data project]} path & {:keys [session tool include-project?]
-                                                    :or {session "s1" tool "Write" include-project? true}}]
+(defn- run-hook [{:keys [home data project]} path & {:keys [session tool include-project? path-key]
+                                                    :or {session "s1" tool "Write" include-project? true path-key :file_path}}]
   (let [event {:session_id session
                :hook_event_name "PostToolUse"
                :tool_name tool
-               :tool_input {:file_path (str path) :content "x"}}
+               :tool_input {path-key (str path) :content "x"}}
         in-rdr (java.io.StringReader. (json/generate-string event))
         out (java.io.StringWriter.)
         err (java.io.StringWriter.)
@@ -210,3 +210,30 @@
             (is (str/includes? text-bin "p1/node.md: `needs` names `gone`")))))
       (finally
         (fs/delete-tree tmp)))))
+
+(deftest hook-extract-file-path-supports-multiple-harnesses
+  (is (= "/repo/plans/p/a.md"
+         (plans/hook-extract-file-path {"tool_input" {"file_path" "/repo/plans/p/a.md"}})))
+  (is (= "/repo/plans/p/a.md"
+         (plans/hook-extract-file-path {"tool_input" {"Path" "/repo/plans/p/a.md"}})))
+  (is (= "/repo/plans/p/a.md"
+         (plans/hook-extract-file-path {"tool_input" {"path" "/repo/plans/p/a.md"}})))
+  (is (= "/repo/plans/p/first.md"
+         (plans/hook-extract-file-path {"tool_input" {"file_path" "/repo/plans/p/first.md"
+                                                      "Path" "/repo/plans/p/second.md"
+                                                      "path" "/repo/plans/p/third.md"}})))
+  (is (= "/repo/plans/p/fallback.md"
+         (plans/hook-extract-file-path {"tool_input" {"file_path" "" "Path" "/repo/plans/p/fallback.md"}})))
+  (is (nil? (plans/hook-extract-file-path {"tool_input" {"content" "only content"}})))
+  (is (nil? (plans/hook-extract-file-path nil)))
+
+  ;; End-to-end hook execution with Antigravity `Path` and generic `path` payloads
+  (with-e2e
+    (fn [{:keys [plans] :as env}]
+      (let [node (write-raw-node plans "p/broken.md" {"needs" "[missing]"})
+            text-antigravity (hook-context (run-hook env node :session "ag1" :tool "edit_file" :path-key :Path :include-project? false))
+            text-generic (hook-context (run-hook env node :session "gen1" :tool "write" :path-key :path :include-project? false))]
+        (is (str/includes? text-antigravity "p/broken.md: `needs` names `missing`, which has no node"))
+        (is (str/includes? text-antigravity "plans/p/broken.md"))
+        (is (str/includes? text-generic "p/broken.md: `needs` names `missing`, which has no node"))
+        (is (str/includes? text-generic "plans/p/broken.md"))))))

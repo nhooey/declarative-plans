@@ -1,6 +1,5 @@
 {
   inputs,
-  devFlakeInputShadowing,
   mkPlansClasspath,
   ...
 }:
@@ -27,6 +26,8 @@
             pkgs.babashka
           ];
         };
+
+        devFlakeInputShadowing.enable = true;
 
         treefmtPresets = {
           enable = true;
@@ -67,12 +68,6 @@
               bb -cp "${plansClasspath}:../../bin:." test
               touch "$out"
             '';
-
-        dev-flake-input-shadowing-tests = import ../tests/integration/dev-flake-input-shadowing.nix {
-          inherit pkgs devFlakeInputShadowing;
-          lib = pkgs.lib;
-          fixturesRoot = ../tests/fixtures/dev-flake-input-shadowing;
-        };
 
         clj-kondo =
           pkgs.runCommand "declarative-plans-clj-kondo"

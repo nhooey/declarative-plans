@@ -1,0 +1,9 @@
+Wave 1 (parallel):
+  01 Core platform/add-cli-format — Add CLI format
+  01 Core platform/add-doc-index — Add doc index
+
+Wave 2 (parallel):
+  01 Core platform/add-cli-help — Add CLI help
+
+Conflicting with in-progress:
+  01 Core platform/extend-parser — Extend parser (conflicts with: 01 Core platform/extract-parser on src/parser/lexer.clj)

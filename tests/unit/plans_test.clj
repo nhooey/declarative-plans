@@ -25,9 +25,10 @@
                    (-> filename (str/replace #"^\d+\s+" "") (str/replace "-" " ") str/capitalize))
          fm-lines (for [[k v] meta-map]
                     (let [kname (str/replace (name k) "_" "-")]
-                      (if (sequential? v)
-                        (str kname ": [" (str/join ", " v) "]")
-                        (str kname ": " v))))
+                      (cond
+                        (sequential? v) (str kname ": [" (str/join ", " v) "]")
+                        (= "observed-commit" kname) (str kname ": \"" v "\"")
+                        :else (str kname ": " v))))
          secs (if (some? sections) sections ["Desired state" "Transition"])
          body-text (or body
                        (str (when heading (str "# " heading "\n\n"))
@@ -37,6 +38,22 @@
      (fs/create-dirs (fs/parent target))
      (spit (str target) content)
      target)))
+
+(defn- write-overview
+  "Write a structurally compliant `_0-overview.md` (with lead summary, Non-Goals, Desired state, and Check)."
+  ([root folder meta-map]
+   (write-overview root folder meta-map {}))
+  ([root folder meta-map {:keys [title summary non-goals? check?]
+                          :or {title "Plan overview"
+                               summary "Summary of the plan."
+                               non-goals? true
+                               check? true}}]
+   (let [body (str "# " title "\n\n"
+                   (when summary (str summary "\n\n"))
+                   (when non-goals? "## Non-Goals\n\nOut of scope.\n\n")
+                   "## Desired state\n\nTarget invariants hold.\n"
+                   (when check? "\n### Check\n\nRun verification.\n"))]
+     (write-node root folder "_0-overview" meta-map {:body body}))))
 
 (defn- run-cmd
   ([root command] (run-cmd root command nil))
@@ -49,9 +66,14 @@
                 (apply plans/-main args))]
      [code (str out) (str err)])))
 
+(defn- check-json [root & extra-args]
+  (let [[code out err] (run-cmd root "check" (concat extra-args ["--json"]))]
+    [code (json/parse-string out true) err]))
+
 (deftest valid-domain-first-graph-checks-clean
   (with-temp-plan
     (fn [root]
+      (write-overview root "skills" {:state "approved" :needs ["uniform-skills"]} {:title "Skills plan"})
       (write-node root "skills/01 Core" "01 Skill lists"
                   {:state "implemented" :touches ["skills/"]}
                   {:sections ["Observed state" "Desired state" "Transition"]})
@@ -60,7 +82,8 @@
       (write-node root "skills/01 Core" "Uniform skills"
                   {:state "approved" :needs ["skill-lists" "lock-wave"]}
                   {:sections ["Desired state"]})
-      (is (= [0 "" ""] (run-cmd root "check"))))))
+      (is (= [0 "" ""] (run-cmd root "check")))
+      (is (= [0 "" ""] (run-cmd root "check" ["--strict"]))))))
 
 (deftest closed-six-field-schema-rejects-legacy-and-unknown-keys
   (with-temp-plan
@@ -120,8 +143,16 @@
       (write-node root "plan-a" "01 Setup" {:state "implemented"})
       (write-node root "plan-b" "01 Setup" {:state "approved" :needs ["plan-a/setup"]})
       (write-node root "plan-b" "02 Follow up" {:state "approved" :needs ["setup"]})
-      (is (= [0 "" ""] (run-cmd root "check")))
-      (is (= [0 "" ""] (run-cmd root "check" ["plan-b"])))))
+      (let [[code parsed err] (check-json root)]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed))))
+      (let [[code parsed err] (check-json root "plan-b")]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed))))))
   (with-temp-plan
     (fn [root]
       (write-node root "plan-a/sub1" "01 Same" {:state "proposed"})
@@ -174,12 +205,14 @@
         (spit (str (fs/path tmp "tracked.txt")) "v2\n")
         (p/shell {:dir (str tmp) :out :string :err :string} "git" "add" "tracked.txt")
         (p/shell {:dir (str tmp) :out :string :err :string} "git" "commit" "-q" "-m" "modify tracked")
+        (write-overview plans-dir "p" {:state "approved" :needs ["stale-node" "fresh-node"]}
+                        {:title "Stale plan"})
         (write-node plans-dir "p" "stale-node"
                     {:state "approved" :observed-commit sha :touches ["tracked.txt"]}
-                    {:sections ["Observed state" "Desired state"]})
+                    {:sections ["Observed state" "Desired state" "Transition"]})
         (write-node plans-dir "p" "fresh-node"
                     {:state "approved" :observed-commit sha :touches ["untouched.txt"]}
-                    {:sections ["Observed state" "Desired state"]})
+                    {:sections ["Observed state" "Desired state" "Transition"]})
         ;; Without --stale: clean
         (is (= [0 "" ""] (run-cmd plans-dir "check")))
         ;; With --stale: warning on stale-node, exit 0
@@ -225,17 +258,19 @@
             parsed (json/parse-string out true)]
         (is (= 0 code))
         (is (= "" err))
-        ;; goal-only is excluded, t1 + t2 in wave 1, t3 in wave 2, t4 in conflicts
+        ;; goal-only is excluded from waves/conflicts and surfaced in closeable-goals
         (is (= [["t1" "t2"] ["t3"]]
                (mapv #(mapv :slug %) (:waves parsed))))
         (is (= ["t4-conflict-ip"]
-               (mapv :slug (:conflicts parsed)))))
+               (mapv :slug (:conflicts parsed))))
+        (is (= ["goal-only"]
+               (mapv :slug (:closeable-goals parsed)))))
       (let [[code out _] (run-cmd root "ready" ["p"])]
         (is (= 0 code))
         (is (str/includes? out "Wave 1 (parallel):"))
         (is (str/includes? out "Wave 2 (parallel):"))
         (is (str/includes? out "Conflicting with in-progress:"))
-        (is (not (str/includes? out "goal-only")))))))
+        (is (str/includes? out "Ready to close (goals):\n  goal-only — Goal only"))))))
 
 (deftest dependency-graph-cycles-and-transitive-queries
   (with-temp-plan
@@ -272,7 +307,11 @@
                   {:sections ["Desired state"]})
       ;; Another broken plan doesn't block checking `overhaul` directly.
       (write-node root "broken" "bad" {:state "bogus"})
-      (is (= [0 "" ""] (run-cmd root "check" ["overhaul"])))
+      (let [[code parsed err] (check-json root "overhaul")]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed))))
       (is (= 1 (first (run-cmd root "check"))))
       (let [[code out err] (run-cmd root "status" ["overhaul"])]
         (is (= 0 code))
@@ -323,7 +362,11 @@
     (fn [root]
       (write-node root "ok" "Overview" {:state "proposed"} {:sections ["Desired state"]})
       (write-node root "ok/01 Work" "01 Step" {:state "proposed"})
-      (is (= [0 "" ""] (run-cmd root "check"))))))
+      (let [[code parsed err] (check-json root)]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed)))))))
 
 (deftest stray-nodes-and-yaml-errors-reported
   (with-temp-plan
@@ -343,23 +386,29 @@
     (fn [root]
       (write-node root "p" "01 Readable name" {:id "custom-stable-id" :state "approved"})
       (write-node root "p" "02 Dependent" {:state "approved" :needs ["custom-stable-id"]})
-      (is (= [0 "" ""] (run-cmd root "check")))
+      (let [[code parsed err] (check-json root)]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed))))
       (let [[code out _] (run-cmd root "ready" ["p"])]
         (is (= 0 code))
         (is (str/includes? out "custom-stable-id"))))))
 
 (deftest cli-arg-parsing-defaults-and-errors
-  (is (= {:command "check" :plan-filter nil :open-only? false :stale? false :json? false :format "mermaid" :plans nil :dirs []}
+  (is (= {:command "check" :plan-filter nil :open-only? false :stale? false :strict? false :json? false :format "mermaid" :level "leaf" :direction "TD" :plans nil :dirs []}
          (plans/parse-args ["check"])))
-  (is (= {:command "status" :plan-filter "my-plan" :open-only? true :stale? true :json? true :format "mermaid" :plans "custom/plans" :dirs []}
+  (is (= {:command "check" :plan-filter "p" :open-only? false :stale? true :strict? true :json? true :format "mermaid" :level "leaf" :direction "TD" :plans nil :dirs []}
+         (plans/parse-args ["check" "p" "--stale" "--strict" "--json"])))
+  (is (= {:command "status" :plan-filter "my-plan" :open-only? true :stale? true :strict? false :json? true :format "mermaid" :level "leaf" :direction "TD" :plans "custom/plans" :dirs []}
          (plans/parse-args ["status" "my-plan" "--open" "--stale" "--json" "--plans" "custom/plans"])))
-  (is (= {:command "graph" :plan-filter "my-plan" :open-only? false :stale? false :json? false :format "dot" :plans nil :dirs []}
-         (plans/parse-args ["graph" "my-plan" "--format" "dot"])))
-  (is (= {:command "check" :plan-filter nil :open-only? false :stale? false :json? false :format "mermaid" :plans nil :dirs ["/tmp/repo"]}
+  (is (= {:command "graph" :plan-filter "my-plan" :open-only? true :stale? false :strict? false :json? false :format "dot" :level "domain" :direction "LR" :plans nil :dirs []}
+         (plans/parse-args ["graph" "my-plan" "--format" "dot" "--level" "domain" "--direction" "LR" "--open"])))
+  (is (= {:command "check" :plan-filter nil :open-only? false :stale? false :strict? false :json? false :format "mermaid" :level "leaf" :direction "TD" :plans nil :dirs ["/tmp/repo"]}
          (plans/parse-args ["-C" "/tmp/repo" "check"])))
-  (is (= {:command "ready" :plan-filter "p" :open-only? false :stale? false :json? true :format "mermaid" :plans "agents/plans" :dirs ["/tmp/a" "sub"]}
+  (is (= {:command "ready" :plan-filter "p" :open-only? false :stale? false :strict? false :json? true :format "mermaid" :level "leaf" :direction "TD" :plans "agents/plans" :dirs ["/tmp/a" "sub"]}
          (plans/parse-args ["-C" "/tmp/a" "-Csub" "ready" "p" "--plans" "agents/plans" "--json"])))
-  (is (= {:command "status" :plan-filter nil :open-only? false :stale? false :json? false :format "mermaid" :plans nil :dirs ["/tmp/repo"]}
+  (is (= {:command "status" :plan-filter nil :open-only? false :stale? false :strict? false :json? false :format "mermaid" :level "leaf" :direction "TD" :plans nil :dirs ["/tmp/repo"]}
          (plans/parse-args ["status" "-C" "/tmp/repo"])))
   (is (:help (plans/parse-args ["--help"])))
   (is (:help (plans/parse-args ["-C" "/tmp/repo" "--help"])))
@@ -369,9 +418,15 @@
   (is (:error (plans/parse-args ["check" "--plans" ""])))
   (is (:error (plans/parse-args ["unknown"])))
   (is (:error (plans/parse-args ["check" "--open"])))
+  (is (:error (plans/parse-args ["ready" "--open"])))
   (is (:error (plans/parse-args ["ready" "--stale"])))
+  (is (:error (plans/parse-args ["status" "--strict"])))
   (is (:error (plans/parse-args ["graph" "--json"])))
   (is (:error (plans/parse-args ["graph" "--format" "svg"])))
+  (is (:error (plans/parse-args ["status" "--level" "domain"])))
+  (is (:error (plans/parse-args ["graph" "--level" "invalid"])))
+  (is (:error (plans/parse-args ["status" "--direction" "LR"])))
+  (is (:error (plans/parse-args ["graph" "--direction" "RL"])))
   (is (:error (plans/parse-args ["check" "--bogus"]))))
 
 (deftest plan-root-preferences-resolution
@@ -394,7 +449,9 @@
           (is (= 0 code))
           (is (str/includes? (str out) "alpha")))
         (let [out (java.io.StringWriter.)
-              code (binding [*out* out]
+              err (java.io.StringWriter.)
+              code (binding [*out* out
+                             *err* err]
                      (plans/-main "-C" (str tmp) "check" "--plans" "agents/plans"))]
           (is (= 0 code))))
       (finally
@@ -415,7 +472,14 @@
       ;; Frontmatter without `state:` in a reserved doc is allowed.
       (spit (str (fs/path root "p" "readme.md")) "---\ntitle: Notes\n---\n\n# Notes\n")
       (write-node root "p/01 Domain" "01 Step" {:state "approved"})
-      (is (= [0 "" ""] (run-cmd root "check")))))
+      (let [[code parsed err] (check-json root)
+            warn-by-where (into {} (map (juxt :where :code)) (:warnings parsed))]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed)))
+        (is (= "legacy-alias" (get warn-by-where "p/01 Domain/_2-Decisions.md")))
+        (is (= "legacy-alias" (get warn-by-where "p/01 Domain/data/"))))))
   (with-temp-plan
     (fn [root]
       ;; `state:` in README.md or _1-decisions.md is flagged as reserved-doc-frontmatter.
@@ -461,7 +525,11 @@
       (write-node root "p/02 Override" "_0-overview"
                   {:id "custom-domain-goal" :state "implemented"}
                   {:title "Override goal" :sections ["Desired state"]})
-      (is (= [0 "" ""] (run-cmd root "check")))
+      (let [[code parsed err] (check-json root)]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed))))
       (let [[graph load-probs] (plans/build (plans/read-plan root))]
         (is (empty? load-probs))
         (is (contains? graph "p/goal"))
@@ -515,8 +583,12 @@
                   {:title "Composable CLI wrappers" :sections ["Desired state"]})
       (write-node root "Composable CLI wrappers" "01 Second leaf"
                   {:state "approved" :needs ["Standalone plans CLI/first-leaf"]})
-      (is (= [0 "" ""] (run-cmd root "check")))
-      (is (= [0 "" ""] (run-cmd root "check" ["Composable CLI wrappers"])))
+      (let [[code parsed _] (check-json root)]
+        (is (= 0 code))
+        (is (empty? (:errors parsed))))
+      (let [[code parsed _] (check-json root "Composable CLI wrappers")]
+        (is (= 0 code))
+        (is (empty? (:errors parsed))))
       (let [[code out err] (run-cmd root "status" ["Standalone plans CLI"])]
         (is (= 0 code))
         (is (= "" err))
@@ -564,7 +636,11 @@
       (write-node other-plans "other" "01 Other step" {:state "approved"})
 
       ;; Basic -C <dir> for check, status, ready, graph
-      (is (= [0 "" ""] (run-raw "-C" (str repo) "check")))
+      (let [[code out _] (run-raw "-C" (str repo) "check" "--json")
+            parsed (json/parse-string out true)]
+        (is (= 0 code))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed))))
       (let [[code out err] (run-raw "-C" (str repo) "status")]
         (is (= 0 code))
         (is (= "" err))
@@ -580,8 +656,8 @@
         (is (str/includes? out "n_demo_base --> n_demo_next")))
 
       ;; Repeatable -C <dir> resolves left-to-right (relative to prior -C, reset on absolute)
-      (is (= [0 "" ""] (run-raw "-C" (str repo) "-C" "nested/sub" "-C" "../.." "check")))
-      (is (= [0 "" ""] (run-raw "-C" (str nested) "-C" (str repo) "check")))
+      (is (= 0 (first (run-raw "-C" (str repo) "-C" "nested/sub" "-C" "../.." "check"))))
+      (is (= 0 (first (run-raw "-C" (str nested) "-C" (str repo) "check"))))
 
       ;; Relative --plans resolves inside -C; absolute --plans overrides -C
       (let [[code out err] (run-raw "-C" (str repo) "ready" "--plans" "agents/plans")]
@@ -682,7 +758,9 @@
     (fn [root]
       (write-node root "p" "123456789012345678902 second-big" {:state "approved"})
       (write-node root "p" "123456789012345678901 first-big" {:state "approved"})
-      (is (= [0 "" ""] (run-cmd root "check")))
+      (let [[code parsed _] (check-json root)]
+        (is (= 0 code))
+        (is (empty? (:errors parsed))))
       (let [[code out err] (run-cmd root "status")]
         (is (= 0 code))
         (is (= "" err))
@@ -733,3 +811,398 @@
         (is (contains? (get codes-by-where "p/02-second.md") "duplicate-id"))
         (is (contains? (get codes-by-where "p/01-first.md") "missing-title"))
         (is (contains? (get codes-by-where "p/01-first.md") "missing-link"))))))
+
+(deftest stale-skips-closed-nodes-and-handles-repo-qualified-touches
+  ;; Unit tests for repo-qualified touches parsing and overlap collision keys
+  (is (= {:repo "org/repo" :path "src/api.rs"}
+         (plans/parse-repo-qualified-touch "org/repo:src/api.rs")))
+  (is (= {:repo "org/repo" :path "src/api"}
+         (plans/parse-repo-qualified-touch "org/repo:src/api/")))
+  (is (nil? (plans/parse-repo-qualified-touch "src/api.rs")))
+  (is (nil? (plans/parse-repo-qualified-touch "./foo:bar")))
+  (is (true? (plans/bare-repo-ref? "org/repo")))
+  (is (true? (plans/bare-repo-ref? "src/foo.rs")))
+  (is (false? (plans/bare-repo-ref? "src/auth/")))
+  (is (false? (plans/bare-repo-ref? "src/a/b.rs")))
+  (is (false? (plans/bare-repo-ref? "src/*")))
+  (is (false? (plans/bare-repo-ref? "org/..")))
+  (is (true? (plans/touches-overlap? "org/repo" "org/repo")))
+  (is (true? (plans/touches-overlap? "org/repo" "org/repo:src/api.rs")))
+  (is (true? (plans/touches-overlap? "org/repo:src/api.rs" "org/repo")))
+  (is (true? (plans/touches-overlap? "org/repo:src/api/" "org/repo:src/api/routes.rs")))
+  (is (true? (plans/touches-overlap? "org/repo:*" "org/repo:README.md")))
+  (is (false? (plans/touches-overlap? "org/repo:src/api.rs" "org/repo:src/ui.rs")))
+  (is (false? (plans/touches-overlap? "org/repo:src/api.rs" "other/repo:src/api.rs")))
+  (is (false? (plans/touches-overlap? "org/repo:src/api.rs" "src/api.rs")))
+
+  ;; Parallel wave scheduling treats repo-qualified touches as collision keys
+  (with-temp-plan
+    (fn [root]
+      (write-overview root "p" {:state "approved" :needs ["r1" "r2" "r3" "r4"]})
+      (write-node root "p" "r1" {:state "approved" :touches ["org/repo"]})
+      (write-node root "p" "r2" {:state "approved" :touches ["org/repo:src/api.rs"]})
+      (write-node root "p" "r3" {:state "approved" :touches ["other/repo:src/api.rs"]})
+      (write-node root "p" "r4" {:state "approved" :touches ["org/repo:src/ui.rs"]})
+      (let [[code out err] (run-cmd root "ready" ["p" "--json"])
+            parsed (json/parse-string out true)]
+        (is (= 0 code))
+        (is (= "" err))
+        ;; r1 collides with r2 and r4 (whole repo vs repo:path), while r3 (other/repo) runs in Wave 1.
+        ;; Wave 2 schedules r2 and r4 in parallel because their paths inside org/repo are disjoint.
+        (is (= [["r1" "r3"] ["r2" "r4"]]
+               (mapv #(mapv :slug %) (:waves parsed)))))))
+
+  ;; End-to-end git --stale checks: closed nodes skipped, foreign repo touches skipped, local 2-segment paths checked
+  (let [tmp (fs/create-temp-dir {:prefix "plans-stale-cross-repo-"})
+        plans-dir (fs/path tmp "plans")]
+    (try
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "init" "-q")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "config" "user.email" "test@example.com")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "config" "user.name" "Test")
+      (fs/create-dirs (fs/path tmp "src"))
+      (fs/create-dirs (fs/path tmp "a"))
+      (spit (str (fs/path tmp "tracked.txt")) "v1\n")
+      (spit (str (fs/path tmp "src" "foo.rs")) "v1\n")
+      (spit (str (fs/path tmp "src" "deleted.rs")) "v1\n")
+      (spit (str (fs/path tmp "a" "b")) "v1\n")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "add" "tracked.txt" "src/foo.rs" "src/deleted.rs" "a/b")
+      (p/shell {:dir (str tmp) :out :string :err :string} "git" "commit" "-q" "-m" "initial")
+      (let [sha (str/trim (:out (p/shell {:dir (str tmp) :out :string} "git" "rev-parse" "--short" "HEAD")))]
+        (spit (str (fs/path tmp "tracked.txt")) "v2\n")
+        (spit (str (fs/path tmp "src" "foo.rs")) "v2\n")
+        (spit (str (fs/path tmp "a" "b")) "v2\n")
+        (fs/delete (fs/path tmp "src" "deleted.rs"))
+        (p/shell {:dir (str tmp) :out :string :err :string} "git" "add" "-A")
+        (p/shell {:dir (str tmp) :out :string :err :string} "git" "commit" "-q" "-m" "modify local paths")
+        (write-overview plans-dir "p"
+                        {:state "approved"
+                         :needs ["done-node" "foreign-path" "foreign-bare" "local-src" "local-ab" "local-deleted" "mixed-local"]})
+        (write-node plans-dir "p" "done-node"
+                    {:state "implemented" :observed-commit sha :touches ["tracked.txt"]})
+        (write-node plans-dir "p" "dropped-node"
+                    {:state "dropped" :observed-commit sha :touches ["tracked.txt"]})
+        ;; Foreign observed-commit SHA from another repo must NOT cause git error when all touches are foreign
+        (write-node plans-dir "p" "foreign-path"
+                    {:state "approved" :observed-commit "deadbeef" :touches ["org/other-repo:src/api.rs"]})
+        (write-node plans-dir "p" "foreign-bare"
+                    {:state "approved" :observed-commit "deadbeef" :touches ["org/other-repo"]})
+        ;; Local two-segment paths still detect staleness (including deleted tracked file)
+        (write-node plans-dir "p" "local-src"
+                    {:state "approved" :observed-commit sha :touches ["src/foo.rs"]})
+        (write-node plans-dir "p" "local-ab"
+                    {:state "approved" :observed-commit sha :touches ["a/b"]})
+        (write-node plans-dir "p" "local-deleted"
+                    {:state "approved" :observed-commit sha :touches ["src/deleted.rs"]})
+        ;; Mixed foreign + local touches checks only the local path cleanly
+        (write-node plans-dir "p" "mixed-local"
+                    {:state "approved" :observed-commit sha :touches ["org/other-repo:src/api.rs" "tracked.txt"]})
+        (let [[code parsed err] (check-json plans-dir "--stale")
+              stale-nodes (set (map :node (filter #(= "stale" (:code %)) (:warnings parsed))))
+              failed-nodes (set (map :node (filter #(= "stale-check-failed" (:code %)) (:warnings parsed))))]
+          (is (= 0 code))
+          (is (= "" err))
+          (is (empty? failed-nodes))
+          (is (= #{"p/local-src" "p/local-ab" "p/local-deleted" "p/mixed-local"}
+                 stale-nodes))))
+      (finally
+        (fs/delete-tree tmp)))))
+
+(deftest status-open-count-invariant-closeable-goals-and-human-gates
+  (with-temp-plan
+    (fn [root]
+      (write-overview root "p"
+                      {:state "approved" :needs ["ready-leaf" "blocked-leaf" "active-leaf" "closeable-goal" "closeable-no-needs" "blocked-goal" "gate-leaf" "gate-goal"]})
+      (write-node root "p" "done-leaf" {:state "implemented"})
+      (write-node root "p" "dropped-leaf" {:state "dropped"})
+      (write-node root "p" "ready-leaf" {:state "approved" :needs ["done-leaf"]})
+      (write-node root "p" "gate-leaf" {:state "proposed"})
+      (write-node root "p" "blocked-leaf" {:state "approved" :needs ["gate-leaf"]})
+      (write-node root "p" "gate-goal" {:state "proposed"} {:sections ["Desired state"]})
+      (write-node root "p" "active-leaf" {:state "in-progress" :needs ["gate-goal"]})
+      ;; Proposed node blocking only another proposed node is NOT a gate
+      (write-node root "p" "proposed-base" {:state "proposed"})
+      (write-node root "p" "proposed-free" {:state "proposed" :needs ["proposed-base"]})
+      ;; Closeable goals: approved pure goals whose needs are all implemented (or empty)
+      (write-node root "p" "closeable-goal" {:state "approved" :needs ["done-leaf"]}
+                  {:sections ["Desired state"]})
+      (write-node root "p" "closeable-no-needs" {:state "approved"}
+                  {:sections ["Desired state"]})
+      ;; Blocked pure goal
+      (write-node root "p" "blocked-goal" {:state "approved" :needs ["ready-leaf"]}
+                  {:sections ["Desired state"]})
+
+      (let [[code out err] (run-cmd root "status" ["p" "--json"])
+            parsed (json/parse-string out true)
+            {:keys [total open ready blocked in_progress proposed closeable implemented dropped]} (:totals parsed)
+            by-slug (into {} (map (juxt :slug identity)) (:nodes parsed))]
+        (is (= 0 code))
+        (is (= "" err))
+        ;; Arithmetic invariants
+        (is (= open (+ ready blocked in_progress proposed closeable)))
+        (is (= total (+ open implemented dropped)))
+        (is (= 1 ready))
+        (is (= 3 blocked)) ;; blocked-leaf, blocked-goal, and p/_0-overview (goal)
+        (is (= 1 in_progress))
+        (is (= 4 proposed)) ;; gate-leaf, gate-goal, proposed-base, proposed-free
+        (is (= 2 closeable)) ;; closeable-goal, closeable-no-needs
+        (is (= 1 implemented))
+        (is (= 1 dropped))
+        ;; Closeable and gate flags in JSON
+        (is (true? (:closeable (get by-slug "closeable-goal"))))
+        (is (true? (:closeable (get by-slug "closeable-no-needs"))))
+        (is (false? (:closeable (get by-slug "blocked-goal"))))
+        (is (true? (:gate (get by-slug "gate-leaf"))))
+        (is (true? (:gate (get by-slug "gate-goal"))))
+        (is (not (:gate (get by-slug "proposed-base"))))
+        (is (not (:gate (get by-slug "proposed-free")))))
+
+      (let [[code out err] (run-cmd root "status" ["p"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/starts-with? out "Total: 13 | open: 11 (ready: 1, blocked: 3, in-progress: 1, proposed: 4, closeable: 2) | implemented: 1 | dropped: 1"))
+        (is (str/includes? out "🚧 Gate leaf `gate-leaf` [proposed, gate]"))
+        (is (str/includes? out "🚧 🎯 Gate goal `gate-goal` [goal, proposed, gate]"))
+        (is (str/includes? out "📝 Proposed base `proposed-base` [proposed]"))
+        (is (str/includes? out "🟢 🎯 Closeable goal `closeable-goal` [goal, closeable]")))
+
+      (let [[code out err] (run-cmd root "ready" ["p"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/includes? out "Ready to close (goals):"))
+        (is (str/includes? out "  closeable-goal — Closeable goal"))
+        (is (str/includes? out "  closeable-no-needs — Closeable no needs")))))
+
+  ;; When ONLY closeable goals exist (zero ready transitions), `plans ready` surfaces them instead of "No ready transitions."
+  (with-temp-plan
+    (fn [root]
+      (write-overview root "done-work" {:state "approved" :needs ["step"]} {:title "Done work"})
+      (write-node root "done-work" "step" {:state "implemented"})
+      (let [[code out err] (run-cmd root "ready" ["done-work"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (not (str/includes? out "No ready transitions.")))
+        (is (str/includes? out "Ready to close (goals):\n  goal — Done work"))))))
+
+(deftest structural-warning-lints-and-strict-flag
+  ;; Compliant fractal plan (with L1 bold Non-Goals lead-in, L2 overview without Non-Goals, and dropped child)
+  ;; passes `check --strict` cleanly with zero warnings
+  (with-temp-plan
+    (fn [root]
+      (write-node root "clean" "_0-overview"
+                  {:state "approved" :needs ["core-goal"]}
+                  {:body "# Clean plan\n\nConcise summary paragraph.\n\n- **Non-goals:** Out of scope.\n\n## Desired state\n\nAll domains green.\n\n### Check\n\nRun checks.\n"})
+      (write-node root "clean/01 Core" "_0-overview"
+                  {:state "in-progress" :needs ["leaf-a"]}
+                  {:body "# Core domain\n\n## Desired state\n\nCore works.\n\n### Check\n\nRun core tests.\n"})
+      (write-node root "clean/01 Core" "01 Leaf a" {:state "approved"})
+      (write-node root "clean/01 Core" "02 Abandoned" {:state "dropped"})
+      (write-node root "clean" "_1-decisions" {:state "proposed"} {:body "# Decisions\n"})
+      ;; Replace _1-decisions with non-node content (no state frontmatter)
+      (spit (str (fs/path root "clean" "_1-decisions.md")) "# Decisions\n\nRationale.\n")
+      (fs/create-dirs (fs/path root "clean" "_data"))
+      (spit (str (fs/path root "clean" "_data" "raw.md")) "Raw evidence.\n")
+      (is (= [0 "" ""] (run-cmd root "check")))
+      (is (= [0 "" ""] (run-cmd root "check" ["--strict"])))
+      (let [[code parsed err] (check-json root "--strict")]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed)))
+        (is (empty? (:warnings parsed))))))
+
+  ;; Verify all 7 warning lints and --strict exit behavior
+  (with-temp-plan
+    (fn [root]
+      ;; 1. missing-overview: plan `no-ov` has no _0-overview.md
+      (write-node root "no-ov" "01 Step" {:state "approved"})
+
+      ;; 2. missing-lead-summary, missing-check (fenced Check must not count), missing-non-goals, unwired-children
+      (write-node root "lints" "_0-overview"
+                  {:state "approved" :needs ["wired-leaf"]}
+                  {:body "# Lints plan\n\n## Desired state\n\n```markdown\n### Check\n```\n"})
+      (write-node root "lints" "01 Wired leaf" {:state "approved"})
+      (write-node root "lints" "02 Unwired leaf" {:state "approved"})
+      (write-node root "lints" "03 Dropped leaf" {:state "dropped"})
+      ;; Proposed overview does NOT trigger unwired-children
+      (write-node root "lints/draft-domain" "_0-overview"
+                  {:state "proposed"}
+                  {:body "# Draft domain\n\n## Desired state\n\nDraft.\n"})
+      (write-node root "lints/draft-domain" "01 Draft leaf" {:state "proposed"})
+
+      ;; 3. closeable-goal: approved pure-goal with all needs implemented
+      (write-node root "lints" "04 Done leaf" {:state "implemented"})
+      (write-node root "lints" "05 Ready milestone"
+                  {:state "approved" :needs ["done-leaf"]}
+                  {:sections ["Desired state"]})
+
+      ;; 4. legacy-alias: goal.md, _2-decisions.md, data/
+      (write-node root "legacy" "goal"
+                  {:state "proposed"}
+                  {:body "# Legacy plan\n\nSummary.\n\n## Non-Goals\n\nNone.\n\n## Desired state\n\nDone.\n\n### Check\n\nTest.\n"})
+      (spit (str (fs/path root "legacy" "_2-decisions.md")) "# Old decisions\n")
+      (fs/create-dirs (fs/path root "legacy" "data"))
+      (spit (str (fs/path root "legacy" "data" "dump.md")) "Raw.\n")
+
+      ;; Without --strict: exit 0, :ok true, all warnings have severity "warning"
+      (let [[code parsed err] (check-json root)
+            warnings (:warnings parsed)
+            codes (set (map :code warnings))
+            by-code (group-by :code warnings)]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:errors parsed)))
+        (is (every? #(= "warning" (:severity %)) warnings))
+        (is (= #{"missing-overview"
+                 "missing-lead-summary"
+                 "missing-check"
+                 "missing-non-goals"
+                 "unwired-children"
+                 "closeable-goal"
+                 "legacy-alias"}
+               codes))
+        (is (= #{"no-ov/"} (set (map :where (get by-code "missing-overview")))))
+        (is (= #{"lints/_0-overview.md"} (set (map :where (get by-code "missing-lead-summary")))))
+        (is (= #{"lints/_0-overview.md" "lints/draft-domain/_0-overview.md"}
+               (set (map :where (get by-code "missing-check")))))
+        (is (= #{"lints/_0-overview.md"} (set (map :where (get by-code "missing-non-goals")))))
+        ;; unwired-children flags lints/_0-overview.md (not Draft domain which is proposed, and excludes dropped-leaf)
+        (let [unwired-list (get by-code "unwired-children")]
+          (is (= 1 (count unwired-list)))
+          (is (= "lints/_0-overview.md" (:where (first unwired-list))))
+          (is (not (some #(= "lints/dropped-leaf" %) (:unwired (first unwired-list)))))
+          (is (some #(= "lints/unwired-leaf" %) (:unwired (first unwired-list)))))
+        (is (= #{"lints/05 Ready milestone.md"} (set (map :where (get by-code "closeable-goal")))))
+        (is (= #{"legacy/goal.md" "legacy/_2-decisions.md" "legacy/data/"}
+               (set (map :where (get by-code "legacy-alias"))))))
+
+      ;; Human output without --strict: prints warnings on stderr, exits 0
+      (let [[code out err] (run-cmd root "check")]
+        (is (= 0 code))
+        (is (= "" out))
+        (is (str/includes? err "warning: no-ov/:"))
+        (is (str/includes? err "warning: legacy/goal.md:")))
+
+      ;; With --strict: exit 1 and :ok false
+      (let [[code parsed err] (check-json root "--strict")]
+        (is (= 1 code))
+        (is (= "" err))
+        (is (false? (:ok parsed)))
+        (is (seq (:warnings parsed))))
+      (let [[code out err] (run-cmd root "check" ["--strict"])]
+        (is (= 1 code))
+        (is (= "" out))
+        (is (str/includes? err "warning:"))))))
+
+(deftest graph-levels-direction-and-open-filtering
+  (with-temp-plan
+    (fn [root]
+      ;; Plan A: multi-domain plan with L1 overview, one closed domain, one open domain with overview,
+      ;; and one open domain WITHOUT L2 overview (must NOT create a false cycle with plan goal)
+      (write-overview root "plan-a"
+                      {:state "approved" :needs ["done-domain-goal" "core-step" "ui-goal"]}
+                      {:title "Plan A"})
+      (write-overview root "plan-a/01 Done domain"
+                      {:state "implemented" :needs ["old-step"]}
+                      {:title "Done domain"})
+      (write-node root "plan-a/01 Done domain" "01 Old step" {:state "implemented"})
+      (write-node root "plan-a/02 Core" "01 Core step" {:state "approved" :needs ["old-step"]})
+      (write-overview root "plan-a/03 UI"
+                      {:state "approved" :needs ["ui-step"]}
+                      {:title "UI domain"})
+      (write-node root "plan-a/03 UI" "01 UI step" {:state "approved" :needs ["core-step"]})
+
+      ;; Plan B: flat plan (no subdirs) depending on Plan A's UI leaf
+      (write-overview root "plan-b"
+                      {:state "approved" :needs ["consume"]}
+                      {:title "Plan B"})
+      (write-node root "plan-b" "01 Consume" {:state "approved" :needs ["plan-a/ui-step"]})
+
+      ;; Plan C: completely implemented plan
+      (write-overview root "plan-c"
+                      {:state "implemented" :needs ["finished"]}
+                      {:title "Plan C"})
+      (write-node root "plan-c" "01 Finished" {:state "implemented"})
+
+      ;; Leaf level with --direction LR and --open omits closed nodes and closed subgraphs
+      (let [[code out err] (run-cmd root "graph" ["plan-a" "--direction" "LR" "--open"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/starts-with? out "flowchart LR\n"))
+        (is (not (str/includes? out "Done domain")))
+        (is (not (str/includes? out "old_step")))
+        (is (str/includes? out "n_plan_a_core_step --> n_plan_a_ui_step")))
+
+      ;; Domain level single plan with --direction LR collapses leaves and lifts cross-domain edges
+      (let [[code out err] (run-cmd root "graph" ["plan-a" "--level" "domain" "--direction" "LR"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/starts-with? out "flowchart LR\n"))
+        ;; Leaf nodes must not appear
+        (is (not (str/includes? out "n_plan_a_ui_step")))
+        (is (not (str/includes? out "n_plan_a_old_step")))
+        ;; Domain reps appear (overview for 01 & 03, synthetic dir for 02, plus L1 goal)
+        (is (str/includes? out "n_plan_a_done_domain_goal[\"Done domain\"]"))
+        (is (str/includes? out "n_plan_a_02_core[\"02 Core\"]"))
+        (is (str/includes? out "n_plan_a_ui_goal[\"UI domain\"]"))
+        (is (str/includes? out "n_plan_a_goal[\"Plan A\"]"))
+        ;; Lifted cross-domain edges (old-step -> core-step, core-step -> ui-step, domains -> goal)
+        (is (str/includes? out "n_plan_a_done_domain_goal --> n_plan_a_02_core"))
+        (is (str/includes? out "n_plan_a_02_core --> n_plan_a_ui_goal"))
+        (is (str/includes? out "n_plan_a_02_core --> n_plan_a_goal"))
+        (is (str/includes? out "n_plan_a_ui_goal --> n_plan_a_goal"))
+        ;; No reverse false cycle from goal back to ui-goal or 02 Core
+        (is (not (str/includes? out "n_plan_a_goal -->"))))
+
+      ;; Multi-plan domain level with --open lifts cross-plan leaf edge and omits closed Plan C & Done domain
+      (let [[code out err] (run-cmd root "graph" ["--level" "domain" "--direction" "LR" "--open"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/starts-with? out "flowchart LR\n"))
+        (is (not (str/includes? out "plan-c")))
+        (is (not (str/includes? out "Done domain")))
+        ;; Plan B flat leaf `consume` collapsed into `plan-b/goal`; edge from `plan-a/ui-step` lifted to `plan-a/ui-goal --> plan-b/goal`
+        (is (str/includes? out "n_plan_a_ui_goal --> n_plan_b_goal")))
+
+      ;; Plan level with DOT format, --direction LR, and --open
+      (let [[code out err] (run-cmd root "graph" ["--level" "plan" "--format" "dot" "--direction" "LR" "--open"])]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (str/includes? out "rankdir=LR;"))
+        (is (str/includes? out "\"plan-a/goal\" [label=\"Plan A\"];"))
+        (is (str/includes? out "\"plan-b/goal\" [label=\"Plan B\"];"))
+        (is (not (str/includes? out "plan-c")))
+        (is (str/includes? out "\"plan-a/goal\" -> \"plan-b/goal\";"))))))
+
+(deftest missing-plan-root-hints-agents-plans
+  (let [tmp (fs/canonicalize (fs/create-temp-dir {:prefix "plans-hint-test-"}))
+        repo-with-agents (fs/path tmp "has-agents")
+        repo-empty (fs/path tmp "empty")]
+    (try
+      (fs/create-dirs (fs/path repo-with-agents "agents" "plans" "alpha"))
+      (fs/create-dirs repo-empty)
+      ;; Default `plans/` missing, no preferences, `agents/plans/` exists -> includes concise hint
+      (let [[code out err] (run-raw "-C" (str repo-with-agents) "check")]
+        (is (= 2 code))
+        (is (= "" out))
+        (is (str/includes? err "no plan folder at"))
+        (is (str/includes? err "--plans agents/plans"))
+        (is (str/includes? err "- Plan root: agents/plans")))
+      ;; Explicit missing --plans does NOT emit agents/plans hint
+      (let [[code _ err] (run-raw "-C" (str repo-with-agents) "check" "--plans" "custom/plans")]
+        (is (= 2 code))
+        (is (not (str/includes? err "--plans agents/plans"))))
+      ;; Configured Plan root in preferences pointing to missing dir does NOT emit agents/plans hint
+      (let [prefs (fs/path repo-with-agents ".agents" "skills" "software-design-declarative-plan-graph.preferences.md")]
+        (fs/create-dirs (fs/parent prefs))
+        (spit (str prefs) "- Plan root: `docs/plans`\n")
+        (let [[code _ err] (run-raw "-C" (str repo-with-agents) "check")]
+          (is (= 2 code))
+          (is (not (str/includes? err "--plans agents/plans")))))
+      ;; When neither plans/ nor agents/plans/ exists -> no hint
+      (let [[code _ err] (run-raw "-C" (str repo-empty) "check")]
+        (is (= 2 code))
+        (is (str/includes? err "no plan folder at"))
+        (is (not (str/includes? err "--plans agents/plans"))))
+      (finally
+        (fs/delete-tree tmp)))))

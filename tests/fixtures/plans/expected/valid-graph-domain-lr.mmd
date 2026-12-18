@@ -1,0 +1,13 @@
+flowchart LR
+  subgraph sg_01_core_platform["01 Core platform"]
+    n_01_core_platform_foundation_goal["Foundation"]
+    n_01_core_platform_runtime_goal["Runtime"]
+    n_01_core_platform_goal["Core platform"]
+  end
+  subgraph sg_02_downstream_app["02 Downstream app"]
+    n_02_downstream_app_goal["Downstream app"]
+  end
+  n_01_core_platform_foundation_goal --> n_01_core_platform_goal
+  n_01_core_platform_foundation_goal --> n_01_core_platform_runtime_goal
+  n_01_core_platform_runtime_goal --> n_01_core_platform_goal
+  n_01_core_platform_runtime_goal --> n_02_downstream_app_goal

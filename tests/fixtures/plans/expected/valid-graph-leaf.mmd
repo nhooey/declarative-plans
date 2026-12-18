@@ -1,0 +1,40 @@
+flowchart TD
+  subgraph sg_01_core_platform["01 Core platform"]
+    subgraph sg_01_core_platform_01_foundation["01 Foundation"]
+      n_01_core_platform_bootstrap_schema["Bootstrap schema"]
+      n_01_core_platform_foundation_goal["Foundation"]
+    end
+    subgraph sg_01_core_platform_02_runtime["02 Runtime"]
+      n_01_core_platform_extract_parser["Extract parser"]
+      n_01_core_platform_add_cli_format["Add CLI format"]
+      n_01_core_platform_add_doc_index["Add doc index"]
+      n_01_core_platform_add_cli_help["Add CLI help"]
+      n_01_core_platform_extend_parser["Extend parser"]
+      n_01_core_platform_wire_runner["Wire runner"]
+      n_01_core_platform_legacy_adapter["Legacy adapter"]
+      n_01_core_platform_runtime_goal["Runtime"]
+    end
+    n_01_core_platform_goal["Core platform"]
+  end
+  subgraph sg_02_downstream_app["02 Downstream app"]
+    n_02_downstream_app_adopt_format["Adopt format"]
+    n_02_downstream_app_goal["Downstream app"]
+  end
+  n_01_core_platform_bootstrap_schema --> n_01_core_platform_add_cli_format
+  n_01_core_platform_bootstrap_schema --> n_01_core_platform_add_cli_help
+  n_01_core_platform_bootstrap_schema --> n_01_core_platform_add_doc_index
+  n_01_core_platform_bootstrap_schema --> n_01_core_platform_extend_parser
+  n_01_core_platform_bootstrap_schema --> n_01_core_platform_extract_parser
+  n_01_core_platform_bootstrap_schema --> n_01_core_platform_foundation_goal
+  n_01_core_platform_foundation_goal --> n_01_core_platform_goal
+  n_01_core_platform_runtime_goal --> n_01_core_platform_goal
+  n_01_core_platform_extract_parser --> n_01_core_platform_runtime_goal
+  n_01_core_platform_add_cli_format --> n_01_core_platform_runtime_goal
+  n_01_core_platform_add_doc_index --> n_01_core_platform_runtime_goal
+  n_01_core_platform_add_cli_help --> n_01_core_platform_runtime_goal
+  n_01_core_platform_extend_parser --> n_01_core_platform_runtime_goal
+  n_01_core_platform_wire_runner --> n_01_core_platform_runtime_goal
+  n_01_core_platform_extract_parser --> n_01_core_platform_wire_runner
+  n_01_core_platform_add_cli_format --> n_01_core_platform_wire_runner
+  n_01_core_platform_add_cli_format --> n_02_downstream_app_adopt_format
+  n_02_downstream_app_adopt_format --> n_02_downstream_app_goal

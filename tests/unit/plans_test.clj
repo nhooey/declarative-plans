@@ -1206,3 +1206,106 @@
         (is (not (str/includes? err "--plans agents/plans"))))
       (finally
         (fs/delete-tree tmp)))))
+
+(def ^:private golden-fixtures-root
+  (fs/canonicalize (fs/path (fs/parent *file*) ".." "fixtures" "plans")))
+
+(defn- golden-tree [name]
+  (fs/path golden-fixtures-root name))
+
+(defn- golden-expected [filename]
+  (slurp (str (fs/path golden-fixtures-root "expected" filename))))
+
+(deftest golden-valid-fixture-check-ready-status-and-graph
+  (let [root (golden-tree "valid")]
+    ;; check and check --strict pass cleanly with zero warnings
+    (is (= [0 "" ""] (run-cmd root "check")))
+    (is (= [0 "" ""] (run-cmd root "check" ["--strict"])))
+    (let [[code parsed err] (check-json root "--strict")]
+      (is (= 0 code))
+      (is (= "" err))
+      (is (true? (:ok parsed)))
+      (is (empty? (:errors parsed)))
+      (is (empty? (:warnings parsed))))
+
+    ;; ready matches golden human output and structured JSON waves/conflicts
+    (is (= [0 (golden-expected "valid-ready.txt") ""]
+           (run-cmd root "ready")))
+    (let [[code out err] (run-cmd root "ready" ["--json"])
+          parsed (json/parse-string out true)]
+      (is (= 0 code))
+      (is (= "" err))
+      (is (= [["add-cli-format" "add-doc-index"] ["add-cli-help"]]
+             (mapv #(mapv :slug %) (:waves parsed))))
+      (is (= ["extend-parser"]
+             (mapv :slug (:conflicts parsed))))
+      (is (empty? (:closeable-goals parsed))))
+
+    ;; status matches golden output and --open omits closed/dropped nodes
+    (is (= [0 (golden-expected "valid-status.txt") ""]
+           (run-cmd root "status")))
+    (let [[code out err] (run-cmd root "status" ["--open"])]
+      (is (= 0 code))
+      (is (= "" err))
+      (is (not (str/includes? out "`bootstrap-schema`")))
+      (is (not (str/includes? out "`legacy-adapter`")))
+      (is (str/includes? out "`add-cli-format`"))
+      (is (str/includes? out "`adopt-format`")))
+
+    ;; graph matches golden leaf Mermaid, domain LR Mermaid, and plan open DOT
+    (is (= [0 (golden-expected "valid-graph-leaf.mmd") ""]
+           (run-cmd root "graph")))
+    (is (= [0 (golden-expected "valid-graph-domain-lr.mmd") ""]
+           (run-cmd root "graph" ["--level" "domain" "--direction" "LR"])))
+    (is (= [0 (golden-expected "valid-graph-plan-open.dot") ""]
+           (run-cmd root "graph" ["--level" "plan" "--format" "dot" "--direction" "LR" "--open"])))))
+
+(deftest golden-invalid-fixture-check-and-fail-closed-commands
+  (let [root (golden-tree "invalid")
+        [code parsed err] (check-json root)
+        errors (:errors parsed)
+        by-code (group-by :code errors)]
+    (is (= 1 code))
+    (is (= "" err))
+    (is (false? (:ok parsed)))
+    (is (empty? (:warnings parsed)))
+    (is (= #{"schema" "missing-link" "lifecycle" "missing-section" "cycle"}
+           (set (keys by-code))))
+    (is (= 3 (count (get by-code "schema"))))
+    (is (= #{"broken/01 Bad schema.md"}
+           (set (map :where (get by-code "schema")))))
+    (is (= #{"broken/02 Missing dep.md"}
+           (set (map :where (get by-code "missing-link")))))
+    (is (= #{"broken/05 Done needs open.md"}
+           (set (map :where (get by-code "lifecycle")))))
+    (is (= #{"broken/06 Missing section.md"}
+           (set (map :where (get by-code "missing-section")))))
+    (is (= [["broken/cycle-alpha" "broken/cycle-beta"]]
+           (mapv :nodes (get by-code "cycle"))))
+
+    ;; Commands that depend on a valid graph fail closed with empty stdout
+    (doseq [cmd ["ready" "status" "graph"]]
+      (let [[cmd-code out cmd-err] (run-cmd root cmd)]
+        (is (= 1 cmd-code) (str cmd " should fail on invalid fixture"))
+        (is (= "" out) (str cmd " should emit empty stdout on invalid fixture"))
+        (is (not (str/blank? cmd-err)) (str cmd " should report diagnostics on stderr"))))))
+
+(deftest golden-warnings-fixture-strict-vs-non-strict
+  (let [root (golden-tree "warnings")
+        [code parsed err] (check-json root)
+        warnings (:warnings parsed)]
+    (is (= 0 code))
+    (is (= "" err))
+    (is (true? (:ok parsed)))
+    (is (empty? (:errors parsed)))
+    (is (= #{"missing-lead-summary"
+             "missing-check"
+             "missing-non-goals"
+             "unwired-children"
+             "closeable-goal"}
+           (set (map :code warnings))))
+    (let [[strict-code strict-parsed strict-err] (check-json root "--strict")]
+      (is (= 1 strict-code))
+      (is (= "" strict-err))
+      (is (false? (:ok strict-parsed)))
+      (is (= (count warnings) (count (:warnings strict-parsed)))))))

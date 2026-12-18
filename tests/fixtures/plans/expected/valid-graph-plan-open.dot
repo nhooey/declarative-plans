@@ -1,0 +1,6 @@
+digraph plans {
+  rankdir=LR;
+  "01 Core platform/goal" [label="Core platform"];
+  "02 Downstream app/goal" [label="Downstream app"];
+  "01 Core platform/goal" -> "02 Downstream app/goal";
+}

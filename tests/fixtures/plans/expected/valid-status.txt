@@ -1,0 +1,20 @@
+Total: 13 | open: 10 (ready: 4, blocked: 5, in-progress: 1, proposed: 0) | implemented: 2 | dropped: 1
+
+01 Core platform/ (🟡 2/11 done)
+├── 01 Foundation/ (✅ 2/2)
+│   ├── ✅ Bootstrap schema `bootstrap-schema` [implemented]
+│   └── ✅ 🎯 Foundation `foundation-goal` [goal, implemented]
+├── 02 Runtime/ (📋 0/8 done)
+│   ├── 🔨 Extract parser `extract-parser` [in-progress]
+│   ├── 🟢 Add CLI format `add-cli-format` [ready]
+│   ├── 🟢 Add doc index `add-doc-index` [ready]
+│   ├── 🟢 Add CLI help `add-cli-help` [ready]
+│   ├── 🟢 Extend parser `extend-parser` [ready]
+│   ├── ⏳ Wire runner `wire-runner` [blocked on extract-parser, add-cli-format]
+│   ├── ➖ 🎯 Legacy adapter `legacy-adapter` [goal, dropped]
+│   └── ⏳ 🎯 Runtime `runtime-goal` [goal, waiting on extract-parser, add-cli-format, add-doc-index, add-cli-help, extend-parser, wire-runner]
+└── ⏳ 🎯 Core platform `goal` [goal, waiting on runtime-goal]
+
+02 Downstream app/ (📋 0/2 done)
+├── ⏳ Adopt format `adopt-format` [blocked on 01 Core platform/add-cli-format]
+└── ⏳ 🎯 Downstream app `goal` [goal, waiting on adopt-format]

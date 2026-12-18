@@ -9,7 +9,7 @@ This repository holds `declarative-plans`, a standalone Babashka CLI (`plans`), 
 - **`dev/`:** `flake-parts` `dev` partition isolating contributor inputs (`devshell`, `treefmt-nix`), checks, formatting, and the default dev shell from root `flake.lock`.
 - **`tests/unit/`:** Babashka unit tests (`bb.edn`, `*_test.clj`, `test_runner.clj`).
 - **`tests/integration/`:** Nix integration tests for `dev-flake-input-shadowing`.
-- **`tests/fixtures/`:** fixture trees used by the integration tests.
+- **`tests/fixtures/`:** standalone fixture trees used by the unit and integration tests.
 - **`.agents/skills.yaml`:** project skill manifest reconciled against the `agent-skills-nixpkgs` catalog.
 
 ## Checks

@@ -13,10 +13,6 @@
   outputs =
     inputs@{ flake-parts, ... }:
     let
-      devFlakeInputShadowing = import ./nix/lib/dev-flake-input-shadowing.nix {
-        lib = inputs.nixpkgs.lib;
-      };
-
       mkPlansClasspath =
         pkgs:
         pkgs.lib.concatStringsSep ":" [
@@ -51,28 +47,11 @@
         extraInputsFlake = ./dev;
         module = {
           _module.args = {
-            inherit devFlakeInputShadowing mkPlansClasspath;
+            inherit mkPlansClasspath;
           };
           imports = [
-            devFlakeInputShadowing.flakeModule
             ./dev/flake-module.nix
           ];
-        };
-      };
-
-      flake = {
-        lib = {
-          inherit (devFlakeInputShadowing)
-            devFlakeShadowedInputs
-            checkDevFlakeInputShadowing
-            mkDevFlakeInputShadowingCommand
-            mkDevFlakeInputShadowingCheck
-            ;
-        };
-
-        flakeModules = {
-          default = devFlakeInputShadowing.flakeModule;
-          devFlakeInputShadowing = devFlakeInputShadowing.flakeModule;
         };
       };
 

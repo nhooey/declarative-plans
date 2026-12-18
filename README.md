@@ -71,11 +71,10 @@ plans hook
 - `packages.<system>.default` / `packages.<system>.plans`: Nix-wrapped Babashka `plans` CLI with pinned Clojars JARs and zero runtime downloads.
 - `packages.<system>.plans-check-hook`: Self-contained `PostToolUse` hook wrapper invoking `plans hook`.
 - `apps.<system>.default`: Runs `plans`.
-- `flakeModules.default` / `flakeModules.devFlakeInputShadowing`: `flake-parts` module registering `checks.<system>.dev-flake-input-shadowing`, which fails `nix flake check` if `dev/flake.nix` (when present) declares bare `nixpkgs`, `flake-parts`, or `systems` inputs instead of `dev-nixpkgs`, `dev-flake-parts`, or `dev-systems`.
-- `lib.checkDevFlakeInputShadowing` / `lib.mkDevFlakeInputShadowingCheck`: Static Nix helper and derivation builder for linting `dev/flake.nix` input shadowing.
 - `formatter.<system>`: Formats Nix files via `treefmt-nix` (isolated in the `dev/` partition).
 - `devShells.<system>.default`: Development shell with `babashka`, `git`, and `plans` (isolated in the `dev/` partition).
+- `devShells.<system>.analysis`: Opt-in Clojure and core structural analysis shell from `nix-dev-modules` (isolated in the `dev/` partition).
 - `checks.<system>.plans`: Runs the Babashka CLI and hook test suite.
-- `checks.<system>.dev-flake-input-shadowing`: Verifies this flake's own `dev/flake.nix` (when present).
-- `checks.<system>.dev-flake-input-shadowing-tests`: Positive and negative fixture tests for the `dev/flake.nix` input-shadowing check.
+- `checks.<system>.clj-kondo`: Lints the Babashka CLI and test suite with `clj-kondo`.
+- `checks.<system>.dev-flake-input-shadowing`: Verifies `dev/flake.nix` uses `dev-`-prefixed shared inputs via `nix-dev-modules`.
 - `checks.<system>.treefmt`: Verifies Nix formatting via `treefmt-nix`.

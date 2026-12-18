@@ -8,6 +8,7 @@
   imports = [
     inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
+    inputs.nix-dev-modules.flakeModules.default
   ];
 
   perSystem =
@@ -17,9 +18,23 @@
       inherit (self'.packages) plans plans-check-hook;
     in
     {
+      nixDevModules = {
+        analysisShell = {
+          enable = true;
+          name = "declarative-plans-analysis";
+          languages = [ "clojure" ];
+          extraPackages = [
+            pkgs.babashka
+          ];
+        };
+
+        treefmtPresets = {
+          enable = true;
+          markdown = false;
+        };
+      };
+
       treefmt = {
-        projectRootFile = "flake.nix";
-        programs.nixfmt.enable = true;
         settings.global.excludes = [
           ".agents/**"
           ".claude/**"
@@ -58,6 +73,24 @@
           lib = pkgs.lib;
           fixturesRoot = ../tests/fixtures/dev-flake-input-shadowing;
         };
+
+        clj-kondo =
+          pkgs.runCommand "declarative-plans-clj-kondo"
+            {
+              src = pkgs.lib.fileset.toSource {
+                root = ./..;
+                fileset = pkgs.lib.fileset.unions [
+                  ../bin
+                  ../tests/unit
+                ];
+              };
+              nativeBuildInputs = [ pkgs.clj-kondo ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              clj-kondo --lint "$src/bin/plans.clj" "$src/tests/unit"
+              touch "$out"
+            '';
       };
 
       devshells.default = {

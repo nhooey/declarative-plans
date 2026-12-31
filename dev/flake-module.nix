@@ -24,6 +24,7 @@
           languages = [ "clojure" ];
           extraPackages = [
             pkgs.babashka
+            pkgs.cmark-gfm
           ];
         };
 
@@ -55,6 +56,7 @@
               };
               nativeBuildInputs = [
                 pkgs.babashka
+                pkgs.cmark-gfm
                 pkgs.git
                 plans
                 plans-check-hook
@@ -92,6 +94,7 @@
         name = "declarative-plans-dev";
         packages = [
           pkgs.babashka
+          pkgs.cmark-gfm
           pkgs.git
           plans
         ];

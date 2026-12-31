@@ -22,13 +22,16 @@
             [babashka.process :as p]
             [cheshire.core :as json]
             [clj-yaml.core :as yaml]
+            [clojure.data.xml :as xml]
             [clojure.string :as str]
             [loom.alg :as la]
             [loom.graph :as lg]
             [malli.core :as m]
             [malli.error :as me]
             [malli.transform :as mt])
-  (:import [java.util Date]))
+  (:import [java.io ByteArrayOutputStream]
+           [java.nio.charset StandardCharsets]
+           [java.util Date Locale]))
 
 (def open-states ["proposed" "approved" "in-progress"])
 (def closed-states ["implemented" "dropped"])
@@ -52,6 +55,12 @@
 (def non-goals-heading-re #"^#{2,6}\s+.*\bnon[- ]goals\b.*$")
 (def non-goals-bold-re #"^(?:[-*+]\s+|\d+\.\s+)?\*\*non[- ]goals\b.*$")
 (def hr-re #"^(?:---+|\*\*\*+|___+)$")
+(def frontmatter-closing-fences #{"---" "..."})
+(def external-uri-re #"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)")
+(def source-line-anchor-re #"^L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?$")
+(def html-comment-re #"(?s)<!--.*?-->")
+(def html-id-attr-re #"(?i)<[a-z][a-z0-9-]*\b[^>]*\bid\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'=<>`]+))")
+(def html-anchor-name-re #"(?i)<a\b[^>]*\bname\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'=<>`]+))")
 (def repo-qualified-path-re #"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._-]+):(.*)$")
 (def bare-repo-ref-re #"^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9._-]+)$")
 (def usage-line
@@ -285,45 +294,52 @@
         (reduce (fn [{:keys [fence title seen-h2?] :as acc} line]
                   (let [trimmed (str/trim line)
                         lower (str/lower-case trimmed)]
-                    (cond
-                      (re-find #"^(?:```|~~~)" trimmed)
-                      (let [marker (subs trimmed 0 3)]
-                        (if (nil? fence)
-                          (assoc acc :fence marker)
-                          (if (str/starts-with? trimmed fence)
-                            (assoc acc :fence nil)
-                            acc)))
+                    (if-let [[_ ticks rest-line] (re-matches #"^(`{3,}|~{3,})(.*)$" trimmed)]
+                      (let [fch (first ticks)
+                            flen (count ticks)]
+                        (cond
+                          (nil? fence)
+                          (if (and (= \` fch) (str/includes? rest-line "`"))
+                            acc
+                            (assoc acc :fence {:char fch :len flen}))
 
-                      fence
-                      acc
+                          (and (= (:char fence) fch)
+                               (>= flen (:len fence))
+                               (str/blank? rest-line))
+                          (assoc acc :fence nil)
 
-                      (and (nil? title) (re-matches #"^#\s+(.+)$" trimmed))
-                      (let [[_ t] (re-matches #"^#\s+(.+)$" trimmed)]
-                        (assoc acc :title (str/trim t)))
+                          :else acc))
+                      (cond
+                        fence
+                        acc
 
-                      (re-matches #"^##\s+(.+)$" trimmed)
-                      (let [[_ h] (re-matches #"^##\s+(.+)$" trimmed)]
-                        (cond-> (-> acc
-                                    (assoc :seen-h2? true)
-                                    (update :sections conj (str/lower-case (str/trim h))))
-                          (re-matches non-goals-heading-re lower)
-                          (assoc :has-non-goals? true)))
+                        (and (nil? title) (re-matches #"^#\s+(.+)$" trimmed))
+                        (let [[_ t] (re-matches #"^#\s+(.+)$" trimmed)]
+                          (assoc acc :title (str/trim t)))
 
-                      :else
-                      (cond-> acc
-                        (re-matches check-heading-re lower)
-                        (assoc :has-check? true)
+                        (re-matches #"^##\s+(.+)$" trimmed)
+                        (let [[_ h] (re-matches #"^##\s+(.+)$" trimmed)]
+                          (cond-> (-> acc
+                                      (assoc :seen-h2? true)
+                                      (update :sections conj (str/lower-case (str/trim h))))
+                            (re-matches non-goals-heading-re lower)
+                            (assoc :has-non-goals? true)))
 
-                        (or (re-matches non-goals-heading-re lower)
-                            (re-matches non-goals-bold-re lower))
-                        (assoc :has-non-goals? true)
+                        :else
+                        (cond-> acc
+                          (re-matches check-heading-re lower)
+                          (assoc :has-check? true)
 
-                        (and title
-                             (not seen-h2?)
-                             (not (str/blank? trimmed))
-                             (not (re-find #"^#{1,6}\s+" trimmed))
-                             (not (re-matches hr-re trimmed)))
-                        (assoc :lead-summary? true)))))
+                          (or (re-matches non-goals-heading-re lower)
+                              (re-matches non-goals-bold-re lower))
+                          (assoc :has-non-goals? true)
+
+                          (and title
+                               (not seen-h2?)
+                               (not (str/blank? trimmed))
+                               (not (re-find #"^#{1,6}\s+" trimmed))
+                               (not (re-matches hr-re trimmed)))
+                          (assoc :lead-summary? true))))))
                 {:fence nil
                  :title nil
                  :seen-h2? false
@@ -823,6 +839,279 @@
                   (unwired-children-warnings graph nodes)
                   (closeable-goal-warnings graph nodes)
                   (legacy-alias-warnings graph nodes plan-filter))))))
+
+;; Pure Markdown link and GFM `#heading-slug` validation (`plans check` only)
+
+(defn blank-frontmatter
+  "Replace leading YAML frontmatter lines (`--- ... ---` or `--- ... ...`) with empty lines
+  so `cmark-gfm --sourcepos` preserves exact 1-based line numbers."
+  [text]
+  (let [s (or text "")
+        lines (vec (str/split s #"\r?\n" -1))]
+    (if (and (seq lines) (= "---" (str/trim (first lines))))
+      (if-let [end (first (keep-indexed (fn [idx line]
+                                          (when (contains? frontmatter-closing-fences (str/trim line))
+                                            (inc idx)))
+                                        (rest lines)))]
+        (str/join "\n" (concat (repeat (inc end) "") (subvec lines (inc end))))
+        s)
+      s)))
+
+(defn- hex-digit-val [ch]
+  (let [n (int ch)]
+    (cond
+      (<= (int \0) n (int \9)) (- n (int \0))
+      (<= (int \a) n (int \f)) (+ 10 (- n (int \a)))
+      (<= (int \A) n (int \F)) (+ 10 (- n (int \A)))
+      :else nil)))
+
+(defn decode-percent-uri
+  "Decode RFC 3986 `%HH` UTF-8 escape sequences in `s` while preserving literal `+`.
+  Returns `{:ok decoded}` or `{:error \"malformed percent-encoding\"}`."
+  [s]
+  (let [s (str s)
+        len (count s)
+        out (StringBuilder.)
+        buf (ByteArrayOutputStream.)
+        flush-buf! (fn []
+                     (when (pos? (.size buf))
+                       (.append out (String. (.toByteArray buf) StandardCharsets/UTF_8))
+                       (.reset buf)))]
+    (loop [i 0]
+      (if (>= i len)
+        (do (flush-buf!)
+            {:ok (str out)})
+        (let [ch (.charAt ^String s i)]
+          (if (= \% ch)
+            (if (>= (+ i 2) len)
+              {:error "malformed percent-encoding"}
+              (let [hi (hex-digit-val (.charAt ^String s (+ i 1)))
+                    lo (hex-digit-val (.charAt ^String s (+ i 2)))]
+                (if (and hi lo)
+                  (do (.write buf (int (+ (* 16 hi) lo)))
+                      (recur (+ i 3)))
+                  {:error "malformed percent-encoding"})))
+            (do (flush-buf!)
+                (.append out ch)
+                (recur (inc i)))))))))
+
+(defn- slug-keep-codepoint? [^long cp]
+  (let [icp (int cp)]
+    (or (= icp (int \-))
+        (= icp (int \_))
+        (Character/isLetterOrDigit icp)
+        (let [t (Character/getType icp)]
+          (or (= t Character/NON_SPACING_MARK)
+              (= t Character/COMBINING_SPACING_MARK)
+              (= t Character/ENCLOSING_MARK)
+              (= t Character/LETTER_NUMBER)
+              (= t Character/OTHER_NUMBER))))))
+
+(defn gfm-heading-slug
+  "Compute the base GitHub Flavored Markdown (`github-slugger`) anchor slug for plain heading `text`.
+  Preserves letters, numbers, combining marks, `-`, and `_`, turning ASCII spaces into `-` without
+  collapsing spaces left by stripped punctuation."
+  [text]
+  (let [lower (.toLowerCase (str/trim (str text)) Locale/ROOT)
+        len (.length lower)
+        sb (StringBuilder.)]
+    (loop [i 0]
+      (if (>= i len)
+        (str sb)
+        (let [cp (.codePointAt lower i)
+              step (Character/charCount cp)]
+          (cond
+            (= cp (int \space)) (.append sb \-)
+            (slug-keep-codepoint? cp) (.appendCodePoint sb cp))
+          (recur (+ i step)))))))
+
+(defn- xml-tag-name [node]
+  (when (xml/element? node)
+    (name (:tag node))))
+
+(defn- xml-start-line [node]
+  (when-let [sp (get-in node [:attrs :sourcepos])]
+    (when-let [[_ line] (re-find #"^(\d+):" sp)]
+      (parse-long line))))
+
+(defn- xml-heading-text
+  "Recursively extract inline plain text from a `cmark-gfm` XML heading element, ignoring `<html_inline>`
+  and XML pretty-print indentation between child elements."
+  [node]
+  (when (xml/element? node)
+    (case (xml-tag-name node)
+      ("text" "code") (apply str (:content node))
+      "html_inline" ""
+      ("softbreak" "linebreak") " "
+      (apply str (map xml-heading-text (:content node))))))
+
+(defn- extract-html-anchors
+  "Extract explicit `id` attributes and `<a name=...>` attributes from raw HTML text, ignoring comments."
+  [html-text]
+  (let [cleaned (str/replace (str html-text) html-comment-re "")
+        pick (fn [[_ dq sq uq]] (or dq sq uq))]
+    (concat (keep pick (re-seq html-id-attr-re cleaned))
+            (keep pick (re-seq html-anchor-name-re cleaned)))))
+
+(defn extract-doc-anchors
+  "Return the set of valid GFM heading slugs (with `github-slugger` `-1`/`-2` deduplication)
+  and explicit HTML anchor IDs from a parsed `cmark-gfm` XML document."
+  [doc]
+  (if-not doc
+    #{}
+    (let [events (letfn [(walk [node]
+                           (when (xml/element? node)
+                             (case (xml-tag-name node)
+                               "heading"
+                               (concat [{:kind :heading :text (xml-heading-text node)}]
+                                       (mapcat walk (:content node)))
+
+                               ("html_inline" "html_block")
+                               (map (fn [a] {:kind :html-anchor :anchor a})
+                                    (extract-html-anchors (apply str (:content node))))
+
+                               (mapcat walk (:content node)))))]
+                   (walk doc))
+          {:keys [used]}
+          (reduce (fn [{:keys [used counts] :as acc} {:keys [kind text anchor]}]
+                    (case kind
+                      :html-anchor
+                      (if (non-blank-string? anchor)
+                        (update acc :used conj anchor)
+                        acc)
+
+                      :heading
+                      (let [base (gfm-heading-slug text)]
+                        (cond
+                          (str/blank? base)
+                          acc
+
+                          (not (contains? used base))
+                          {:used (conj used base)
+                           :counts (assoc counts base (get counts base 0))}
+
+                          :else
+                          (loop [n (inc (get counts base 0))]
+                            (let [cand (str base "-" n)]
+                              (if (contains? used cand)
+                                (recur (inc n))
+                                {:used (conj used cand)
+                                 :counts (assoc counts base n)})))))))
+                  {:used #{} :counts {}}
+                  events)]
+      used)))
+
+(defn split-link-destination
+  "Split a non-external Markdown link destination into `{:destination raw :raw-path ... :raw-fragment ...}`,
+  stripping optional `?query` before `#fragment`. Returns nil for external schemes (`http:`, `mailto:`, `//`, etc.)."
+  [raw-dest]
+  (when (string? raw-dest)
+    (let [dest (str/trim raw-dest)]
+      (when (and (not (str/blank? dest))
+                 (not (re-find external-uri-re dest)))
+        (let [hash-idx (str/index-of dest "#")
+              before-hash (if hash-idx (subs dest 0 hash-idx) dest)
+              raw-frag (when hash-idx (subs dest (inc hash-idx)))
+              q-idx (str/index-of before-hash "?")
+              raw-path (if q-idx (subs before-hash 0 q-idx) before-hash)]
+          {:destination dest
+           :raw-path raw-path
+           :raw-fragment (when (and raw-frag (not (str/blank? raw-frag))) raw-frag)})))))
+
+(defn extract-doc-links
+  "Extract relative `<link>` and `<image>` references from a parsed `cmark-gfm` XML document,
+  preserving 1-based `:line` from `sourcepos`."
+  [doc]
+  (if-not doc
+    []
+    (letfn [(walk [node inherited-line]
+              (when (xml/element? node)
+                (let [line (or (xml-start-line node) inherited-line)
+                      tag (xml-tag-name node)
+                      here (when (or (= "link" tag) (= "image" tag))
+                             (when-let [parts (split-link-destination (get-in node [:attrs :destination]))]
+                               [(assoc parts :line (or line 1))]))]
+                  (concat here (mapcat #(walk % line) (:content node))))))]
+      (vec (walk doc 1)))))
+
+(defn markdown-link-warnings
+  "Validate relative Markdown links and `#heading-slug` anchors purely against pre-resolved target facts."
+  [{:keys [sources targets]}]
+  (vec
+   (for [{:keys [where plan node anchors links]} (sort-by :where sources)
+         :let [base-ctx (cond-> {:where where :plan plan}
+                          node (assoc :node node))]
+         {:keys [destination raw-path raw-fragment line target-key]} links
+         :let [ctx (assoc base-ctx :line line)
+               path-res (decode-percent-uri (or raw-path ""))
+               frag-res (when raw-fragment (decode-percent-uri raw-fragment))]
+         problem
+         (cond
+           (:error path-res)
+           [(make-problem "warning" "broken-link"
+                          (str "line " line ": broken relative link `" destination "` (" (:error path-res) ")")
+                          ctx)]
+
+           (str/blank? (:ok path-res))
+           (cond
+             (nil? raw-fragment)
+             []
+
+             (:error frag-res)
+             [(make-problem "warning" "broken-anchor"
+                            (str "line " line ": broken heading anchor `#" raw-fragment "` in `" where "` (" (:error frag-res) ")")
+                            ctx)]
+
+             (not (contains? anchors (:ok frag-res)))
+             [(make-problem "warning" "broken-anchor"
+                            (str "line " line ": broken heading anchor `#" (:ok frag-res) "` in `" where "`")
+                            ctx)]
+
+             :else [])
+
+           :else
+           (let [{:keys [exists? directory? markdown? display-target has-readme? readme-display readme-anchors]
+                  target-anchors :anchors} (get targets target-key)
+                 disp (or display-target (:ok path-res))]
+             (cond
+               (not exists?)
+               [(make-problem "warning" "broken-link"
+                              (str "line " line ": broken relative link `" destination "` (target `" disp "` does not exist)")
+                              ctx)]
+
+               (nil? raw-fragment)
+               []
+
+               (:error frag-res)
+               [(make-problem "warning" "broken-anchor"
+                              (str "line " line ": broken heading anchor `#" raw-fragment "` in `" disp "` (" (:error frag-res) ")")
+                              ctx)]
+
+               markdown?
+               (if (contains? target-anchors (:ok frag-res))
+                 []
+                 [(make-problem "warning" "broken-anchor"
+                                (str "line " line ": broken heading anchor `#" (:ok frag-res) "` in `" disp "`")
+                                ctx)])
+
+               directory?
+               (if has-readme?
+                 (if (contains? readme-anchors (:ok frag-res))
+                   []
+                   [(make-problem "warning" "broken-anchor"
+                                  (str "line " line ": broken heading anchor `#" (:ok frag-res) "` in `" (or readme-display disp) "`")
+                                  ctx)])
+                 [(make-problem "warning" "broken-anchor"
+                                (str "line " line ": broken anchor `#" (:ok frag-res) "` on non-Markdown target `" disp "`")
+                                ctx)])
+
+               :else
+               (if (re-matches source-line-anchor-re (:ok frag-res))
+                 []
+                 [(make-problem "warning" "broken-anchor"
+                                (str "line " line ": broken anchor `#" (:ok frag-res) "` on non-Markdown target `" disp "`")
+                                ctx)]))))]
+     problem)))
 
 ;; Touches overlap detection and parallel wave planning (`plans ready`)
 
@@ -1883,6 +2172,7 @@
                          {:plan plan
                           :relpath relpath
                           :stem (fs/strip-ext (fs/file-name path))
+                          :text text
                           :document doc
                           :body body
                           :problems (into fm-problems yaml-problems)}))
@@ -1898,6 +2188,139 @@
       :plan-dirs (mapv first all-plan-dirs)
       :legacy-data-dirs legacy-data-dirs
       :matched-plans (count matched)})))
+
+(defn- markdown-file-path? [path]
+  (let [lname (str/lower-case (fs/file-name path))]
+    (or (str/ends-with? lname ".md")
+        (str/ends-with? lname ".markdown"))))
+
+(defn parse-markdown-xml
+  "Parse frontmatter-blanked Markdown `text` via `cmark-gfm --sourcepos --to xml`."
+  [text]
+  (let [res (p/shell {:in (blank-frontmatter text) :out :string :err :string :continue true}
+                     "cmark-gfm" "--sourcepos" "--to" "xml"
+                     "--extension" "table" "--extension" "strikethrough"
+                     "--extension" "autolink" "--extension" "tasklist")]
+    (when (zero? (:exit res))
+      (xml/parse-str (:out res) :support-dtd false))))
+
+(defn- find-directory-readme [dir-path]
+  (when (fs/directory? dir-path)
+    (first (sort (filter #(and (fs/regular-file? %) (readme-file? %))
+                         (fs/list-dir dir-path))))))
+
+(defn collect-link-check-inputs
+  "Parse selected plan Markdown sources with `cmark-gfm` and resolve referenced relative targets
+  with memoization so every referenced file is parsed at most once."
+  [root raw graph plan-filter]
+  (let [abs-root (fs/normalize (fs/absolutize (fs/path root)))
+        node-by-where (into {} (map (juxt :where :id)) (or (::all-nodes (meta graph)) (vals graph)))
+        selected-files (filter (fn [{:keys [plan]}]
+                                 (or (nil? plan-filter) (= plan-filter plan)))
+                               (:files raw))
+        selected-reserved (filter (fn [{:keys [plan]}]
+                                    (if plan-filter
+                                      (= plan-filter plan)
+                                      true))
+                                  (:reserved-docs raw))
+        raw-sources (concat
+                     (map (fn [{:keys [relpath plan text]}]
+                            {:where relpath
+                             :plan plan
+                             :node (get node-by-where relpath)
+                             :text text
+                             :abs-path (fs/normalize (fs/path abs-root relpath))})
+                          selected-files)
+                     (map (fn [{:keys [relpath plan text]}]
+                            {:where relpath
+                             :plan plan
+                             :node nil
+                             :text text
+                             :abs-path (fs/normalize (fs/path abs-root relpath))})
+                          selected-reserved))
+        parsed-sources (mapv (fn [{:keys [abs-path text] :as src}]
+                               (let [doc (parse-markdown-xml text)
+                                     anchors (extract-doc-anchors doc)
+                                     links (extract-doc-links doc)]
+                                 (assoc src
+                                        :abs-key (str abs-path)
+                                        :anchors anchors
+                                        :links links)))
+                             raw-sources)
+        anchor-cache (atom (into {} (map (juxt :abs-key :anchors)) parsed-sources))
+        anchors-for-md! (fn [md-path]
+                          (let [k (str md-path)]
+                            (if (contains? @anchor-cache k)
+                              (get @anchor-cache k)
+                              (let [a (try
+                                        (extract-doc-anchors (parse-markdown-xml (slurp k)))
+                                        (catch Exception _ #{}))]
+                                (swap! anchor-cache assoc k a)
+                                a))))
+        target-cache (atom {})
+        probe-target! (fn [abs-target need-anchors?]
+                        (let [k (str abs-target)
+                              existing (get @target-cache k)
+                              base (or existing
+                                       (let [exists? (fs/exists? abs-target)
+                                             dir? (and exists? (fs/directory? abs-target))
+                                             md? (and exists? (fs/regular-file? abs-target) (markdown-file-path? abs-target))
+                                             disp (rel-posix abs-root abs-target)]
+                                         {:exists? exists?
+                                          :directory? dir?
+                                          :markdown? md?
+                                          :display-target disp}))
+                              enriched (cond
+                                         (not need-anchors?)
+                                         base
+
+                                         (and (:markdown? base) (not (contains? base :anchors)))
+                                         (assoc base :anchors (anchors-for-md! abs-target))
+
+                                         (and (:directory? base) (not (contains? base :has-readme?)))
+                                         (if-let [readme (find-directory-readme abs-target)]
+                                           (let [norm-readme (fs/normalize readme)]
+                                             (assoc base
+                                                    :has-readme? true
+                                                    :readme-display (rel-posix abs-root norm-readme)
+                                                    :readme-anchors (anchors-for-md! norm-readme)))
+                                           (assoc base :has-readme? false))
+
+                                         :else base)]
+                          (when (not= enriched existing)
+                            (swap! target-cache assoc k enriched))
+                          k))
+        resolved-sources
+        (mapv (fn [{:keys [where plan node abs-path anchors links]}]
+                (let [src-dir (fs/parent abs-path)
+                      resolved-links
+                      (mapv (fn [{:keys [raw-path raw-fragment] :as lnk}]
+                              (let [path-res (decode-percent-uri (or raw-path ""))]
+                                (if (and (:ok path-res) (not (str/blank? (:ok path-res))))
+                                  (if-let [abs-target (try
+                                                        (fs/normalize (fs/path src-dir (:ok path-res)))
+                                                        (catch Exception _ nil))]
+                                    (assoc lnk :target-key (probe-target! abs-target (boolean raw-fragment)))
+                                    lnk)
+                                  lnk)))
+                            links)]
+                  {:where where
+                   :plan plan
+                   :node node
+                   :anchors anchors
+                   :links resolved-links}))
+              parsed-sources)]
+    {:sources resolved-sources
+     :targets @target-cache}))
+
+(defn compute-link-warnings
+  "Validate relative Markdown links and GFM `#heading-slug` anchors across selected plan documents.
+  Invoked only by `plans check`; degrades to a single `link-check-unavailable` warning if `cmark-gfm` is missing."
+  [root raw graph plan-filter]
+  (if-not (fs/which "cmark-gfm")
+    [(make-problem "warning" "link-check-unavailable"
+                   "cmark-gfm not found on PATH; skipping Markdown link validation")]
+    (markdown-link-warnings (collect-link-check-inputs root raw graph plan-filter))))
 
 (defn local-git-history?
   "Return true when `path` has at least one commit in `repo-dir`'s git history."
@@ -2147,16 +2570,18 @@
                                        (if stale? (staleness-warnings graph stale-map) []))]
                     (case command
                       "check"
-                      (let [failed? (or (seq errors) (and strict? (seq warnings)))]
+                      (let [link-warns (compute-link-warnings root raw graph plan-filter)
+                            all-warnings (into warnings link-warns)
+                            failed? (or (seq errors) (and strict? (seq all-warnings)))]
                         (if json?
                           (do (println (json/generate-string {:ok (not failed?)
                                                               :errors errors
-                                                              :warnings warnings}))
+                                                              :warnings all-warnings}))
                               (if failed? 1 0))
                           (do (binding [*out* *err*]
                                 (doseq [e errors]
                                   (println (format-problem e)))
-                                (doseq [w warnings]
+                                (doseq [w all-warnings]
                                   (println (str "warning: " (format-problem w)))))
                               (if failed? 1 0))))
 

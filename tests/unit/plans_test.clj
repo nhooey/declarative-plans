@@ -1309,3 +1309,281 @@
       (is (= "" strict-err))
       (is (false? (:ok strict-parsed)))
       (is (= (count warnings) (count (:warnings strict-parsed)))))))
+
+(deftest parse-body-respects-nested-four-backtick-and-tilde-fences
+  ;; 4-backtick outer fence enclosing a 3-backtick inner fence must not close early and leak `## Transition` or `### Check`
+  (let [body (str "# Overview with nested fences\n\n"
+                  "Summary line.\n\n"
+                  "## Non-Goals\n\nNone.\n\n"
+                  "## Desired state\n\n"
+                  "````markdown\n"
+                  "# Example leaf\n\n"
+                  "```mermaid\n"
+                  "flowchart LR\n"
+                  "  A --> B\n"
+                  "```\n\n"
+                  "## Transition\n\n"
+                  "1. Example step inside 4-backtick fence.\n\n"
+                  "### Check\n\n"
+                  "- Example check inside 4-backtick fence.\n"
+                  "````\n\n"
+                  "~~~~markdown\n"
+                  "~~~diff\n"
+                  "-old\n"
+                  "+new\n"
+                  "~~~\n\n"
+                  "## Observed state\n\n"
+                  "Inside tilde fence.\n"
+                  "~~~~\n")
+        parsed (plans/parse-body body)]
+    (is (= "Overview with nested fences" (:title parsed)))
+    (is (= #{"non-goals" "desired state"} (:sections parsed)))
+    (is (false? (:has-check? parsed)))
+    (is (true? (:has-non-goals? parsed)))
+    (is (true? (:lead-summary? parsed))))
+
+  ;; CommonMark §4.5: backtick info strings containing backticks do not open a fence
+  (let [body (str "# Inline code line\n\n"
+                  "```inline```\n\n"
+                  "## Desired state\n\nReal section.\n")
+        parsed (plans/parse-body body)]
+    (is (= #{"desired state"} (:sections parsed))))
+
+  ;; End-to-end overview node with 4-backtick nested example passes `plans check --strict` without `goal-has-transition`
+  (with-temp-plan
+    (fn [root]
+      (write-node root "p" "_0-overview"
+                  {:state "approved" :needs ["step"]}
+                  {:body (str "# Plan with example\n\n"
+                              "Summary paragraph.\n\n"
+                              "## Non-Goals\n\nOut of scope.\n\n"
+                              "## Desired state\n\n"
+                              "````markdown\n"
+                              "```diff\n-a\n+b\n```\n\n"
+                              "## Transition\n\nNot a real transition.\n"
+                              "````\n\n"
+                              "### Check\n\nReal check.\n")})
+      (write-node root "p" "01 Step" {:state "approved"})
+      (is (= [0 "" ""] (run-cmd root "check" ["--strict"]))))))
+
+(deftest markdown-link-pure-helpers
+  ;; RFC 3986 percent-decoding preserves literal `+` and decodes UTF-8 sequences
+  (is (= {:ok "01 Domain/01 Leaf.md"} (plans/decode-percent-uri "01%20Domain/01%20Leaf.md")))
+  (is (= {:ok "c++_abi.md"} (plans/decode-percent-uri "c++_abi.md")))
+  (is (= {:ok "a+b c.md"} (plans/decode-percent-uri "a+b%20c.md")))
+  (is (= {:ok "café.md"} (plans/decode-percent-uri "caf%C3%A9.md")))
+  (is (:error (plans/decode-percent-uri "bad%2")))
+  (is (:error (plans/decode-percent-uri "bad%ZZ.md")))
+
+  ;; Exact `github-slugger` punctuation and whitespace parity
+  (is (= "boundaries--cross-plan-order" (plans/gfm-heading-slug "Boundaries & cross-plan order")))
+  (is (= "before--after" (plans/gfm-heading-slug "Before → After")))
+  (is (= "stage-12-parsing-withfigautocomplete"
+         (plans/gfm-heading-slug "Stage 1–2 parsing: @withfig/autocomplete")))
+  (is (= "optional-cli-plans" (plans/gfm-heading-slug "Optional CLI (plans)")))
+  (is (= "snake_case-and-kebab-case" (plans/gfm-heading-slug "snake_case and kebab-case")))
+
+  ;; External URI filtering and query/fragment splitting
+  (is (nil? (plans/split-link-destination "https://example.com/a#b")))
+  (is (nil? (plans/split-link-destination "http://example.com")))
+  (is (nil? (plans/split-link-destination "mailto:dev@example.com")))
+  (is (nil? (plans/split-link-destination "tel:+15551234")))
+  (is (nil? (plans/split-link-destination "data:text/plain,hello")))
+  (is (nil? (plans/split-link-destination "//cdn.example.com/a.png")))
+  (is (= {:destination "../../src/core.rs?plain=1#L10-L25"
+          :raw-path "../../src/core.rs"
+          :raw-fragment "L10-L25"}
+         (plans/split-link-destination "../../src/core.rs?plain=1#L10-L25")))
+  (is (= {:destination "#desired-state"
+          :raw-path ""
+          :raw-fragment "desired-state"}
+         (plans/split-link-destination "#desired-state")))
+
+  ;; `blank-frontmatter` preserves exact 1-based line numbers
+  (let [raw "---\nstate: approved\n---\n\n# Title\n"
+        blanked (plans/blank-frontmatter raw)]
+    (is (= "\n\n\n\n# Title\n" blanked))
+    (is (= (count (str/split raw #"\n" -1))
+           (count (str/split blanked #"\n" -1))))))
+
+(deftest markdown-link-and-gfm-anchor-validation
+  ;; 1. Clean plan exercising spaces, %20, literal `+`, GFM punctuation slugs, duplicate headings,
+  ;; HTML anchors, code/comment immunity, external URLs, directories, repo-relative files, and _data/ exclusion
+  (let [tmp (fs/create-temp-dir {:prefix "plans-links-valid-"})
+        root (fs/path tmp "plans")]
+    (try
+      (fs/create-dirs (fs/path tmp "docs" "adr"))
+      (fs/create-dirs (fs/path tmp "src"))
+      (fs/create-dirs (fs/path root "01 Plan" "_data"))
+      (fs/create-dirs (fs/path root "01 Plan" "_data" "sub"))
+      (spit (str (fs/path tmp "docs" "adr" "0001.md")) "# ADR 0001\n\n## Decision\n\nUse parser.\n")
+      (spit (str (fs/path tmp "src" "core.rs")) "pub fn main() {}\n")
+      (spit (str (fs/path root "01 Plan" "c++_abi.md"))
+            "---\nid: cpp-abi\nstate: approved\n---\n\n# C++ ABI\n\n## Desired state\n\nABI holds.\n\n## Transition\n\nUpdate header.\n")
+      ;; `_data` fixtures are excluded as link sources (even with broken links) but valid as link targets
+      (spit (str (fs/path root "01 Plan" "_data" "raw.md"))
+            "# Raw dump\n\nSee [ignored broken](does-not-exist.md#nope).\n")
+      (spit (str (fs/path root "01 Plan" "_data" "README.md"))
+            "# Data index\n\n## Inventory snapshot\n\nDetails.\n")
+      (spit (str (fs/path root "README.md"))
+            "# Plans\n\n- [01 Plan](<01 Plan/_0-overview.md#desired-state>)\n- [External](https://example.com/missing)\n")
+      (spit (str (fs/path root "01 Plan" "_1-decisions.md"))
+            (str "# Decisions\n\n"
+                 "## Boundaries & cross-plan order\n\nRationale.\n\n"
+                 "## Before → After\n\nDelta.\n\n"
+                 "## Stage 1–2 parsing: @withfig/autocomplete\n\nParser notes.\n\n"
+                 "## Optional CLI (`plans`)\n\nCLI notes.\n\n"
+                 "<a id=\"custom-anchor\"></a>\n\n"
+                 "### Check\n\nFirst check.\n\n"
+                 "### Check 1\n\nLiteral numbered check.\n\n"
+                 "### Check\n\nSecond check collides with Check 1 and becomes check-2.\n"))
+      (write-node root "01 Plan" "_0-overview"
+                  {:state "approved" :needs ["leaf" "cpp-abi"]}
+                  {:body (str "# Plan 01\n\n"
+                              "Summary with [self](#desired-state) and [external](https://example.com/404).\n\n"
+                              "- [Angle leaf](<01 Domain/01 Leaf.md#desired-state>)\n"
+                              "- [Encoded leaf](01%20Domain/01%20Leaf.md#desired-state)\n"
+                              "- [Plus filename](c++_abi.md#desired-state)\n"
+                              "- [Ampersand slug](_1-decisions.md#boundaries--cross-plan-order)\n"
+                              "- [Arrow slug](_1-decisions.md#before--after)\n"
+                              "- [En-dash and punct slug](_1-decisions.md#stage-12-parsing-withfigautocomplete)\n"
+                              "- [Inline code heading](_1-decisions.md#optional-cli-plans)\n"
+                              "- [HTML anchor](_1-decisions.md#custom-anchor)\n"
+                              "- [First dup](_1-decisions.md#check)\n"
+                              "- [Literal dup](_1-decisions.md#check-1)\n"
+                              "- [Collision-safe dup](_1-decisions.md#check-2)\n"
+                              "- [Data dir](_data/)\n"
+                              "- [Data dir README anchor](_data/#inventory-snapshot)\n"
+                              "- [Data file target](_data/raw.md#raw-dump)\n"
+                              "- [Repo ADR](../../docs/adr/0001.md#decision)\n"
+                              "- [Repo source lines](../../src/core.rs#L10-L25)\n"
+                              "- [Mailto](mailto:dev@example.com) and [Proto-rel](//example.com/x)\n\n"
+                              "Inline code `[fake](missing.md#nope)` is ignored.\n\n"
+                              "<!-- [commented](missing.md#nope) -->\n\n"
+                              "```markdown\n"
+                              "[fenced-3](missing.md#nope)\n"
+                              "```\n\n"
+                              "````markdown\n"
+                              "```diff\n-a\n+b\n```\n"
+                              "[fenced-4](missing.md#nope)\n"
+                              "````\n\n"
+                              "~~~markdown\n"
+                              "[tilde-fenced](missing.md#nope)\n"
+                              "~~~\n\n"
+                              "## Non-Goals\n\nOut of scope.\n\n"
+                              "## Desired state\n\nAll links valid.\n\n"
+                              "### Check\n\nRun `plans check --strict`.\n")})
+      (write-node root "01 Plan/01 Domain" "01 Leaf"
+                  {:state "approved"}
+                  {:body (str "# Leaf\n\n"
+                              "See [Sibling](<../../02 Sibling plan/_0-overview.md#desired-state>).\n\n"
+                              "## Desired state\n\nWorks.\n\n"
+                              "## Transition\n\nImplement.\n")})
+      (write-overview root "02 Sibling plan" {:state "approved" :needs ["sib-leaf"]}
+                      {:title "Sibling plan"})
+      (write-node root "02 Sibling plan" "01 Sib leaf" {:state "approved"})
+
+      (is (= [0 "" ""] (run-cmd root "check")))
+      (is (= [0 "" ""] (run-cmd root "check" ["--strict"])))
+      (let [[code parsed err] (check-json root "--strict")]
+        (is (= 0 code))
+        (is (= "" err))
+        (is (true? (:ok parsed)))
+        (is (empty? (:warnings parsed))))
+      (finally
+        (fs/delete-tree tmp))))
+
+  ;; 2. Broken links, broken anchors, line numbers, plan-filter scoping, strict exit, and non-blocking other commands
+  (let [tmp (fs/create-temp-dir {:prefix "plans-links-broken-"})
+        root (fs/path tmp "plans")]
+    (try
+      (fs/create-dirs (fs/path tmp "src"))
+      (fs/create-dirs (fs/path root "alpha" "_data" "empty-dir"))
+      (spit (str (fs/path tmp "src" "core.rs")) "pub fn main() {}\n")
+      (spit (str (fs/path root "alpha" "_1-decisions.md"))
+            "# Decisions\n\n<!-- <a id=\"hidden-anchor\"></a> -->\n\n## Real heading\n\nBody.\n")
+      ;; Line numbers in alpha/_0-overview.md:
+      ;; 1: ---
+      ;; 2: state: approved
+      ;; 3: needs: [step]
+      ;; 4: ---
+      ;; 5:
+      ;; 6: # Alpha
+      ;; 7:
+      ;; 8: Summary [missing](missing.md).
+      ;; 9: Bad [self](#no-such-self).
+      ;; 10: Bad [adr](_1-decisions.md#hidden-anchor).
+      ;; 11: Bad [source](../../src/core.rs#not-a-line).
+      ;; 12: Bad [dir](_data/empty-dir/#nope).
+      ;; 13: Bad [pct](bad%ZZ.md).
+      (write-node root "alpha" "_0-overview"
+                  {:state "approved" :needs ["step"]}
+                  {:body (str "# Alpha\n\n"
+                              "Summary [missing](missing.md).\n"
+                              "Bad [self](#no-such-self).\n"
+                              "Bad [adr](_1-decisions.md#hidden-anchor).\n"
+                              "Bad [source](../../src/core.rs#not-a-line).\n"
+                              "Bad [dir](_data/empty-dir/#nope).\n"
+                              "Bad [pct](bad%ZZ.md).\n\n"
+                              "## Non-Goals\n\nNone.\n\n"
+                              "## Desired state\n\nDone.\n\n"
+                              "### Check\n\nVerify.\n")})
+      (write-node root "alpha" "01 Step" {:state "approved"})
+      ;; Second plan with its own broken link to test positional plan-filter scoping
+      (write-node root "beta" "_0-overview"
+                  {:state "approved" :needs ["b-step"]}
+                  {:body (str "# Beta\n\n"
+                              "Summary [other missing](nope.md).\n\n"
+                              "## Non-Goals\n\nNone.\n\n"
+                              "## Desired state\n\nDone.\n\n"
+                              "### Check\n\nVerify.\n")})
+      (write-node root "beta" "01 B step" {:state "approved"})
+
+      ;; Non-strict `plans check alpha`: exit 0, warnings on stderr with exact line numbers, beta excluded
+      (let [[code out err] (run-cmd root "check" ["alpha"])]
+        (is (= 0 code))
+        (is (= "" out))
+        (is (str/includes? err "warning: alpha/_0-overview.md: line 8: broken relative link `missing.md`"))
+        (is (str/includes? err "warning: alpha/_0-overview.md: line 9: broken heading anchor `#no-such-self`"))
+        (is (str/includes? err "warning: alpha/_0-overview.md: line 10: broken heading anchor `#hidden-anchor`"))
+        (is (str/includes? err "warning: alpha/_0-overview.md: line 11: broken anchor `#not-a-line` on non-Markdown target"))
+        (is (str/includes? err "warning: alpha/_0-overview.md: line 12: broken anchor `#nope` on non-Markdown target"))
+        (is (str/includes? err "warning: alpha/_0-overview.md: line 13: broken relative link `bad%ZZ.md`"))
+        (is (not (str/includes? err "beta/_0-overview.md"))))
+
+      ;; JSON + `--strict`: exit 1, :ok false, structured codes and lines
+      (let [[code parsed err] (check-json root "alpha" "--strict")
+            by-line (into {} (map (juxt :line :code)) (:warnings parsed))]
+        (is (= 1 code))
+        (is (= "" err))
+        (is (false? (:ok parsed)))
+        (is (empty? (:errors parsed)))
+        (is (= {8 "broken-link"
+                9 "broken-anchor"
+                10 "broken-anchor"
+                11 "broken-anchor"
+                12 "broken-anchor"
+                13 "broken-link"}
+               by-line)))
+
+      ;; Unfiltered `plans check --strict` includes beta's broken link too
+      (let [[code parsed _] (check-json root "--strict")
+            wheres (set (map :where (:warnings parsed)))]
+        (is (= 1 code))
+        (is (= #{"alpha/_0-overview.md" "beta/_0-overview.md"} wheres)))
+
+      ;; `ready`, `status`, and `graph` are never blocked by broken Markdown links
+      (doseq [cmd ["ready" "status" "graph"]]
+        (let [[code out err] (run-cmd root cmd ["alpha"])]
+          (is (= 0 code) (str cmd " should succeed even with broken Markdown links"))
+          (is (= "" err) (str cmd " should emit empty stderr"))
+          (is (not (str/blank? out)) (str cmd " should emit normal stdout"))))
+
+      ;; Packaged CLI subprocess check when PLANS_BIN is available (verifies bundled `cmark-gfm`)
+      (when-let [plans-bin (System/getenv "PLANS_BIN")]
+        (let [res (p/shell {:out :string :err :string :continue true}
+                           plans-bin "check" "alpha" "--strict" "--plans" (str root))]
+          (is (= 1 (:exit res)))
+          (is (str/includes? (:err res) "broken relative link `missing.md`"))))
+      (finally
+        (fs/delete-tree tmp)))))

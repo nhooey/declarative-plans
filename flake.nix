@@ -71,6 +71,7 @@
             name = "plans";
             runtimeInputs = [
               pkgs.babashka
+              pkgs.cmark-gfm
               pkgs.git
             ];
             text = ''

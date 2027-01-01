@@ -1957,155 +1957,224 @@
       (map #(str "- " %) others)
       ["The edit went ahead. Fix these, or carry on if later nodes will; once the graph is done, run `plans check`."]))))
 
-(defn hook-extract-file-path
-  "Extract the edited file path from a PostToolUse event payload across harnesses
-  (`file_path`, `Path`, or `path` under `tool_input`)."
+(def hook-envelope-specs
+  "PostToolUse wire-protocol metadata aligned to `agent-harness-specs`."
+  {:claude-hook-specific
+   {:file-path-keys ["file_path" "Path" "path"]
+    :session-id-keys ["session_id" "sessionId"]
+    :project-dir-keys ["workspaceRoot"]}
+
+   :antigravity-protojson
+   {:file-path-keys ["Path" "file_path" "path"]
+    :session-id-keys ["conversationId" "session_id"]
+    :project-dir-keys ["workspacePaths"]}
+
+   :portable-agent-plugin
+   {:file-path-keys ["file_path" "Path" "path"]
+    :session-id-keys ["session_id"]
+    :project-dir-keys []}})
+
+(defn hook-envelope-style
+  "Detect the `agent-harness-specs` wire envelope style from a PostToolUse event map."
+  [event]
+  (if-not (map? event)
+    :claude-hook-specific
+    (cond
+      (or (map? (get event "toolCall"))
+          (contains? event "conversationId")
+          (contains? event "workspacePaths"))
+      :antigravity-protojson
+
+      (and (contains? event "tool_result")
+           (not (contains? event "tool_response"))
+           (not (contains? event "hook_event_name")))
+      :portable-agent-plugin
+
+      :else
+      :claude-hook-specific)))
+
+(defn- first-non-blank-in
+  [m ks]
+  (when (map? m)
+    (some #(let [v (get m %)]
+             (when (non-blank-string? v) v))
+          ks)))
+
+(defn hook-extract-tool-input
+  "Extract the tool input map from a PostToolUse event (`toolCall.args` for Antigravity, `tool_input` otherwise)."
   [event]
   (when (map? event)
-    (let [input (get event "tool_input")]
-      (when (map? input)
-        (some #(let [v (get input %)]
-                 (when (non-blank-string? v) v))
-              ["file_path" "Path" "path"])))))
+    (let [args (when (= :antigravity-protojson (hook-envelope-style event))
+                 (get-in event ["toolCall" "args"]))
+          input (or (when (map? args) args)
+                    (get event "tool_input"))]
+      (when (map? input) input))))
 
-(defn hook-output [text]
-  (when text
-    {:hookSpecificOutput {:hookEventName "PostToolUse"
-                          :additionalContext text}}))
+(defn hook-extract-file-path
+  "Extract the edited file path from a PostToolUse event payload across harnesses
+  (`tool_input.{file_path,Path,path}` or Antigravity `toolCall.args.{Path,file_path,path}`)."
+  [event]
+  (let [style (hook-envelope-style event)
+        keys-order (get-in hook-envelope-specs [style :file-path-keys])]
+    (first-non-blank-in (hook-extract-tool-input event) keys-order)))
+
+(defn hook-extract-session-id
+  "Extract the session or conversation identifier from a PostToolUse event."
+  [event]
+  (let [style (hook-envelope-style event)
+        keys-order (get-in hook-envelope-specs [style :session-id-keys])]
+    (first-non-blank-in event keys-order)))
+
+(defn hook-extract-project-dir
+  "Resolve the project root from environment override or event payload (`workspacePaths[0]`, `workspaceRoot`)."
+  [event env-project-dir]
+  (or (when (non-blank-string? env-project-dir) env-project-dir)
+      (when (map? event)
+        (or (let [ws (get event "workspacePaths")]
+              (when (sequential? ws)
+                (first (filter non-blank-string? ws))))
+            (let [wr (get event "workspaceRoot")]
+              (when (non-blank-string? wr) wr))))))
+
+(defn hook-extract-cwd
+  "Resolve the hook working directory from the event payload (`cwd`) or process `env-cwd`."
+  [event env-cwd]
+  (or (when (map? event)
+        (let [c (get event "cwd")]
+          (when (non-blank-string? c) c)))
+      env-cwd))
+
+(defn hook-output
+  "Format the PostToolUse stdout JSON payload matching the harness wire schema.
+  Defaults to `:claude-hook-specific` when called with 1 argument."
+  ([text]
+   (hook-output text nil))
+  ([text event]
+   (when text
+     (case (hook-envelope-style event)
+       :antigravity-protojson
+       (let [prev (when (map? event) (get event "result"))]
+         {:overwriteResult (if (non-blank-string? prev)
+                             (str prev "\n\n" text)
+                             text)})
+
+       :portable-agent-plugin
+       {:additional_context text}
+
+       {:hookSpecificOutput {:hookEventName "PostToolUse"
+                             :additionalContext text}}))))
 
 ;; CLI argument parsing with babashka.cli
 
 (def cli-spec
-  {:plans     {:coerce :string
-               :desc "Root directory of the plan graph"}
-   :open      {:coerce :boolean
-               :default false
-               :desc "Show only open nodes (status, graph commands)"}
-   :stale     {:coerce :boolean
-               :default false
-               :desc "Check git history for stale observed-commit snapshots (check, status)"}
-   :strict    {:coerce :boolean
-               :default false
-               :desc "Treat warnings as errors (check command)"}
-   :json      {:coerce :boolean
-               :default false
-               :desc "Emit structured JSON output (check, ready, status)"}
-   :format    {:coerce :string
-               :desc "Graph output format: mermaid or dot (graph command)"}
-   :level     {:coerce :string
-               :desc "Graph granularity: plan, domain, or leaf (graph command)"}
-   :direction {:coerce :string
-               :desc "Graph layout direction: TD or LR (graph command)"}
-   :help      {:alias :h
-               :coerce :boolean
-               :desc "Show usage help"}})
+  {:dir         {:alias :C
+                 :coerce [:string]
+                 :default []
+                 :desc "Run as if started in <dir> (repeatable)"}
+   :plans       {:coerce :string
+                 :desc "Root directory of the plan graph"}
+   :open        {:coerce :boolean
+                 :default false
+                 :desc "Show only open nodes (status, graph commands)"}
+   :stale       {:coerce :boolean
+                 :default false
+                 :desc "Check git history for stale observed-commit snapshots (check, status)"}
+   :strict      {:coerce :boolean
+                 :default false
+                 :desc "Treat warnings as errors (check command)"}
+   :json        {:coerce :boolean
+                 :default false
+                 :desc "Emit structured JSON output (check, ready, status)"}
+   :format      {:coerce :string
+                 :desc "Graph output format: mermaid or dot (graph command)"}
+   :level       {:coerce :string
+                 :desc "Graph granularity: plan, domain, or leaf (graph command)"}
+   :direction   {:coerce :string
+                 :desc "Graph layout direction: TD or LR (graph command)"}
+   :help        {:alias :h
+                 :coerce :boolean
+                 :desc "Show usage help"}
+   :command     {:coerce :string}
+   :plan-filter {:coerce :string}})
 
-(defn extract-dir-args
-  "Extract repeatable `-C <dir>` (or `-C<dir>`) flags from `argv`, returning `{:dirs [...] :rest [...]}` or `{:error ...}`."
-  [argv]
-  (loop [xs (vec argv)
-         dirs []
-         rest-args []]
-    (if (empty? xs)
-      {:dirs dirs :rest rest-args}
-      (let [arg (first xs)
-            tail (subvec xs 1)]
-        (cond
-          (= "--" arg)
-          {:dirs dirs :rest (into rest-args xs)}
+(def ^:private valid-commands
+  #{"check" "ready" "status" "graph" "hook"})
 
-          (= "-C" arg)
-          (if (empty? tail)
-            {:error "-C requires a directory argument"}
-            (let [d (first tail)]
-              (if (str/blank? d)
-                {:error "-C requires a directory argument"}
-                (recur (subvec tail 1) (conj dirs d) rest-args))))
+(def ^:private command-flag-rules
+  [{:opt :open      :commands #{"status" "graph"}          :error "--open is only valid with status or graph"}
+   {:opt :stale     :commands #{"check" "status"}          :error "--stale is only valid with check or status"}
+   {:opt :strict    :commands #{"check"}                   :error "--strict is only valid with check"}
+   {:opt :json      :commands #{"check" "ready" "status"}  :error "--json is only valid with check, ready, or status"}
+   {:opt :format    :commands #{"graph"}                   :error "--format is only valid with graph"}
+   {:opt :level     :commands #{"graph"}                   :error "--level is only valid with graph"}
+   {:opt :direction :commands #{"graph"}                   :error "--direction is only valid with graph"}])
 
-          (and (str/starts-with? arg "-C") (> (count arg) 2))
-          (let [d (subs arg 2)]
-            (if (str/blank? d)
-              {:error "-C requires a directory argument"}
-              (recur tail (conj dirs d) rest-args)))
+(def ^:private enum-option-rules
+  [{:opt :format    :allowed #{"mermaid" "dot"}        :label "--format must be mermaid or dot"}
+   {:opt :level     :allowed #{"plan" "domain" "leaf"} :label "--level must be plan, domain, or leaf"}
+   {:opt :direction :allowed #{"TD" "LR"}              :label "--direction must be TD or LR"}])
 
-          :else
-          (recur tail dirs (conj rest-args arg)))))))
+(defn- validate-parsed-cli
+  [opts extra]
+  (let [cmd (:command opts)
+        plan-filter (:plan-filter opts)]
+    (or (when (some str/blank? (:dir opts))
+          "-C requires a directory argument")
+        (when (nil? cmd)
+          usage-line)
+        (when-not (contains? valid-commands cmd)
+          (str "unknown command: " cmd))
+        (when (and (= "hook" cmd) plan-filter)
+          (str "unexpected argument: " plan-filter))
+        (when (seq extra)
+          (str "unexpected argument: " (first extra)))
+        (some (fn [{:keys [opt commands error]}]
+                (when (and (get opts opt) (not (contains? commands cmd)))
+                  error))
+              command-flag-rules)
+        (some (fn [{:keys [opt allowed label]}]
+                (when-let [v (get opts opt)]
+                  (when-not (contains? allowed v)
+                    (str label ", got: " v))))
+              enum-option-rules)
+        (when (and (contains? opts :plans) (str/blank? (:plans opts)))
+          "--plans requires a directory argument"))))
 
 (defn parse-args
-  "Parse CLI arguments using `babashka.cli` into an options map or `{:error ...}`."
+  "Parse CLI arguments using `babashka.cli/parse-opts` into an options map or `{:error ...}`."
   [argv]
-  (let [{:keys [dirs rest error]} (extract-dir-args argv)]
-    (if error
-      {:error error}
-      (try
-        (let [{:keys [opts args]} (cli/parse-args rest {:spec cli-spec :restrict true})
-              [cmd plan-filter & extra] args
-              fmt (:format opts)
-              level (:level opts)
-              direction (:direction opts)]
-          (cond
-            (:help opts)
-            {:help true}
+  (let [parse-error (volatile! nil)
+        opts (cli/parse-opts argv
+                             {:spec cli-spec
+                              :restrict true
+                              :repeated-opts true
+                              :no-keyword-opts true
+                              :args->opts [:command :plan-filter]
+                              :error-fn (fn [{:keys [msg]}]
+                                          (when-not @parse-error
+                                            (vreset! parse-error msg)))})
+        extra (:args (:org.babashka/cli (meta opts)))]
+    (cond
+      @parse-error
+      {:error @parse-error}
 
-            (nil? cmd)
-            {:error usage-line}
+      (:help opts)
+      {:help true}
 
-            (not (contains? #{"check" "ready" "status" "graph" "hook"} cmd))
-            {:error (str "unknown command: " cmd)}
-
-            (and (= "hook" cmd) plan-filter)
-            {:error (str "unexpected argument: " plan-filter)}
-
-            (seq extra)
-            {:error (str "unexpected argument: " (first extra))}
-
-            (and (:open opts) (not (contains? #{"status" "graph"} cmd)))
-            {:error "--open is only valid with status or graph"}
-
-            (and (:stale opts) (not (contains? #{"check" "status"} cmd)))
-            {:error "--stale is only valid with check or status"}
-
-            (and (:strict opts) (not= "check" cmd))
-            {:error "--strict is only valid with check"}
-
-            (and (:json opts) (not (contains? #{"check" "ready" "status"} cmd)))
-            {:error "--json is only valid with check, ready, or status"}
-
-            (and fmt (not= "graph" cmd))
-            {:error "--format is only valid with graph"}
-
-            (and fmt (not (contains? #{"mermaid" "dot"} fmt)))
-            {:error (str "--format must be mermaid or dot, got: " fmt)}
-
-            (and level (not= "graph" cmd))
-            {:error "--level is only valid with graph"}
-
-            (and level (not (contains? #{"plan" "domain" "leaf"} level)))
-            {:error (str "--level must be plan, domain, or leaf, got: " level)}
-
-            (and direction (not= "graph" cmd))
-            {:error "--direction is only valid with graph"}
-
-            (and direction (not (contains? #{"TD" "LR"} direction)))
-            {:error (str "--direction must be TD or LR, got: " direction)}
-
-            (and (contains? opts :plans) (str/blank? (:plans opts)))
-            {:error "--plans requires a directory argument"}
-
-            :else
-            {:command cmd
-             :plan-filter plan-filter
-             :open-only? (boolean (:open opts))
-             :stale? (boolean (:stale opts))
-             :strict? (boolean (:strict opts))
-             :json? (boolean (:json opts))
-             :format (or fmt "mermaid")
-             :level (or level "leaf")
-             :direction (or direction "TD")
-             :plans (:plans opts)
-             :dirs dirs}))
-        (catch clojure.lang.ExceptionInfo e
-          {:error (ex-message e)})))))
+      :else
+      (if-let [err (validate-parsed-cli opts extra)]
+        {:error err}
+        {:command (:command opts)
+         :plan-filter (:plan-filter opts)
+         :open-only? (boolean (:open opts))
+         :stale? (boolean (:stale opts))
+         :strict? (boolean (:strict opts))
+         :json? (boolean (:json opts))
+         :format (or (:format opts) "mermaid")
+         :level (or (:level opts) "leaf")
+         :direction (or (:direction opts) "TD")
+         :plans (:plans opts)
+         :dirs (:dir opts)}))))
 
 ;; The shell: the only functions that touch the file system, git, or streams
 
@@ -2500,15 +2569,20 @@
   ([] (run-hook {}))
   ([{:keys [home project-dir plugin-data cwd]
      :or {home (System/getenv "HOME")
-          project-dir (System/getenv "CLAUDE_PROJECT_DIR")
-          plugin-data (System/getenv "CLAUDE_PLUGIN_DATA")
+          project-dir (or (System/getenv "CLAUDE_PROJECT_DIR")
+                          (System/getenv "GROK_WORKSPACE_ROOT"))
+          plugin-data (or (System/getenv "CLAUDE_PLUGIN_DATA")
+                          (System/getenv "PLUGIN_DATA")
+                          (System/getenv "GROK_PLUGIN_DATA"))
           cwd (str (fs/cwd))}}]
    (try
      (let [raw-in (slurp *in*)
            event (if (str/blank? raw-in) {} (json/parse-string raw-in))
            file-path (hook-extract-file-path event)
-           folder (resolve-hook-folder home project-dir)]
-       (when-let [{:keys [root folder rest]} (resolve-hook-target file-path folder project-dir cwd)]
+           eff-project-dir (hook-extract-project-dir event project-dir)
+           eff-cwd (hook-extract-cwd event cwd)
+           folder (resolve-hook-folder home eff-project-dir)]
+       (when-let [{:keys [root folder rest]} (resolve-hook-target file-path folder eff-project-dir eff-cwd)]
          (let [plans-root (fs/path root folder)]
            (when (and (fs/directory? plans-root) (not (hook-non-node-path? rest)))
              (let [node-path (fs/path plans-root rest)
@@ -2516,13 +2590,13 @@
                    findings (into load-problems (check graph))
                    node-id (when (fs/regular-file? node-path)
                              (hook-extract-explicit-id (slurp (str node-path))))
-                   store (hook-reported-path plugin-data (get event "session_id"))
+                   store (hook-reported-path plugin-data (hook-extract-session-id event))
                    reported (read-hook-reported store)
                    [own others] (hook-choose findings rest reported node-id)
                    after (hook-remembered findings reported (into own others))]
                (when (not= after reported)
                  (write-hook-reported store after))
-               (when-let [result (hook-output (hook-message folder rest own others))]
+               (when-let [result (hook-output (hook-message folder rest own others) event)]
                  (println (json/generate-string result))))))))
      (catch Exception _ nil))
    0))

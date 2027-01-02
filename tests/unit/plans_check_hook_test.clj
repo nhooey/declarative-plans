@@ -237,3 +237,72 @@
         (is (str/includes? text-antigravity "plans/p/broken.md"))
         (is (str/includes? text-generic "p/broken.md: `needs` names `missing`, which has no node"))
         (is (str/includes? text-generic "plans/p/broken.md"))))))
+
+(defn- substitute-placeholders [v file-path project-dir]
+  (cond
+    (string? v) (-> v
+                    (str/replace "__FILE_PATH__" (str file-path))
+                    (str/replace "__PROJECT_DIR__" (str project-dir)))
+    (map? v) (into {} (map (fn [[k val]] [k (substitute-placeholders val file-path project-dir)])) v)
+    (vector? v) (mapv #(substitute-placeholders % file-path project-dir) v)
+    :else v))
+
+(defn- run-raw-hook-event [{:keys [home data project]} event & {:keys [include-project? cwd]}]
+  (let [in-rdr (java.io.StringReader. (json/generate-string event))
+        out (java.io.StringWriter.)
+        err (java.io.StringWriter.)
+        code (binding [*in* in-rdr
+                       *out* out
+                       *err* err]
+               (plans/run-hook {:home (str home)
+                                :project-dir (when include-project? (str project))
+                                :plugin-data (str data)
+                                :cwd (str (or cwd project))}))]
+    (is (= 0 code))
+    (is (= "" (str err)))
+    (str out)))
+
+(deftest agent-harness-specs-post-tool-use-envelopes
+  (let [fixture-path (fs/path ".." "fixtures" "agent-harness-specs" "post-tool-use-envelopes.json")
+        fixture (json/parse-string (slurp (str fixture-path)))]
+    (is (= 1 (get fixture "schema_version")))
+    (is (= "tool.after_execute" (get fixture "canonical_event")))
+    (doseq [[harness spec] (get fixture "harnesses")]
+      (with-e2e
+        (fn [{:keys [plans project] :as env}]
+          (let [node (write-raw-node plans "p/broken.md" {"needs" "[missing]"})
+                event (substitute-placeholders (get spec "sample_event") node project)
+                out (run-raw-hook-event env event :include-project? (= harness "claude-code") :cwd "/tmp")
+                parsed (json/parse-string out true)
+                expected-shape (get spec "output_shape")]
+            (is (= (str node) (plans/hook-extract-file-path event))
+                (str harness " file_path extraction"))
+            (is (some? (plans/hook-extract-session-id event))
+                (str harness " session_id extraction"))
+            (case expected-shape
+              "hookSpecificOutput"
+              (let [ho (:hookSpecificOutput parsed)]
+                (is (= "PostToolUse" (:hookEventName ho)) (str harness " hookEventName"))
+                (is (str/includes? (:additionalContext ho) "p/broken.md: `needs` names `missing`")
+                    (str harness " additionalContext")))
+
+              "overwriteResult"
+              (let [res (:overwriteResult parsed)]
+                (is (string? res) (str harness " overwriteResult"))
+                (is (str/starts-with? res "File updated.\n\n")
+                    (str harness " read-modify-write preserves original result"))
+                (is (str/includes? res "p/broken.md: `needs` names `missing`")
+                    (str harness " overwriteResult includes findings")))
+
+              "additional_context"
+              (let [ctx (:additional_context parsed)]
+                (is (string? ctx) (str harness " additional_context"))
+                (is (str/includes? ctx "p/broken.md: `needs` names `missing`")
+                    (str harness " additional_context includes findings"))))))))
+
+    ;; Antigravity blind overwriteResult when `result` is omitted
+    (is (= {:overwriteResult "Plans check warning"}
+           (plans/hook-output "Plans check warning"
+                              {"hookEventName" "PostToolUse"
+                               "conversationId" "agy-1"
+                               "toolCall" {"name" "edit_file" "args" {"Path" "/repo/plans/p/a.md"}}})))))

@@ -410,7 +410,12 @@
          (plans/parse-args ["-C" "/tmp/a" "-Csub" "ready" "p" "--plans" "agents/plans" "--json"])))
   (is (= {:command "status" :plan-filter nil :open-only? false :stale? false :strict? false :json? false :format "mermaid" :level "leaf" :direction "TD" :plans nil :dirs ["/tmp/repo"]}
          (plans/parse-args ["status" "-C" "/tmp/repo"])))
+  (is (= {:command "graph" :plan-filter "my-plan" :open-only? true :stale? false :strict? false :json? false :format "dot" :level "domain" :direction "LR" :plans nil :dirs []}
+         (plans/parse-args ["graph" "my-plan" "--format=dot" "--level=domain" "--direction=LR" "--open"])))
+  (is (= {:command "status" :plan-filter nil :open-only? false :stale? false :strict? false :json? false :format "mermaid" :level "leaf" :direction "TD" :plans "custom/plans" :dirs ["/tmp/repo"]}
+         (plans/parse-args ["status" "-C" "/tmp/repo" "--plans=custom/plans"])))
   (is (:help (plans/parse-args ["--help"])))
+  (is (:help (plans/parse-args ["-h"])))
   (is (:help (plans/parse-args ["-C" "/tmp/repo" "--help"])))
   (is (:error (plans/parse-args ["-C"])))
   (is (:error (plans/parse-args ["check" "-C"])))
@@ -427,7 +432,12 @@
   (is (:error (plans/parse-args ["graph" "--level" "invalid"])))
   (is (:error (plans/parse-args ["status" "--direction" "LR"])))
   (is (:error (plans/parse-args ["graph" "--direction" "RL"])))
-  (is (:error (plans/parse-args ["check" "--bogus"]))))
+  (is (:error (plans/parse-args ["check" "--bogus"])))
+  (let [err (java.io.StringWriter.)
+        code (binding [*err* err]
+               (plans/-main "check" "--bogus"))]
+    (is (= 2 code))
+    (is (str/includes? (str err) "error:"))))
 
 (deftest plan-root-preferences-resolution
   (is (= "agents/plans"

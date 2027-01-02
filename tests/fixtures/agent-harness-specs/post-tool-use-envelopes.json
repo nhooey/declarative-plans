@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "canonical_event": "tool.after_execute",
+  "native_event": "PostToolUse",
+  "harnesses": {
+    "claude-code": {
+      "envelope_style": "claude_hook_specific",
+      "hook_env_vars": {
+        "project_dir": ["CLAUDE_PROJECT_DIR"],
+        "plugin_data": ["CLAUDE_PLUGIN_DATA"]
+      },
+      "input_paths": {
+        "tool_name": "tool_name",
+        "tool_input": "tool_input",
+        "tool_response": "tool_response",
+        "session_id": "session_id"
+      },
+      "output_shape": "hookSpecificOutput",
+      "sample_event": {
+        "hook_event_name": "PostToolUse",
+        "session_id": "claude-session-1",
+        "tool_name": "Edit",
+        "tool_input": {
+          "file_path": "__FILE_PATH__"
+        },
+        "tool_response": "ok"
+      }
+    },
+    "antigravity-cli": {
+      "envelope_style": "antigravity_protojson",
+      "hook_env_vars": {
+        "project_dir": [],
+        "plugin_data": ["PLUGIN_DATA"]
+      },
+      "input_paths": {
+        "tool_name": "toolCall.name",
+        "tool_input": "toolCall.args",
+        "tool_result": "result",
+        "session_id": "conversationId"
+      },
+      "output_shape": "overwriteResult",
+      "sample_event": {
+        "hookEventName": "PostToolUse",
+        "conversationId": "agy-conv-1",
+        "workspacePaths": ["__PROJECT_DIR__"],
+        "cwd": "__PROJECT_DIR__",
+        "toolCall": {
+          "id": "call-1",
+          "name": "edit_file",
+          "args": {
+            "Path": "__FILE_PATH__"
+          }
+        },
+        "result": "File updated."
+      }
+    },
+    "codex": {
+      "envelope_style": "codex_hook_specific",
+      "hook_env_vars": {
+        "project_dir": [],
+        "plugin_data": ["PLUGIN_DATA", "CLAUDE_PLUGIN_DATA"]
+      },
+      "input_paths": {
+        "tool_name": "tool_name",
+        "tool_input": "tool_input",
+        "tool_response": "tool_response",
+        "session_id": "session_id"
+      },
+      "output_shape": "hookSpecificOutput",
+      "sample_event": {
+        "hook_event_name": "PostToolUse",
+        "session_id": "codex-session-1",
+        "cwd": "__PROJECT_DIR__",
+        "tool_name": "apply_patch",
+        "tool_input": {
+          "file_path": "__FILE_PATH__"
+        },
+        "tool_response": "patched"
+      }
+    },
+    "grok-build": {
+      "envelope_style": "grok_stdin_json",
+      "hook_env_vars": {
+        "project_dir": ["GROK_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR"],
+        "plugin_data": ["GROK_PLUGIN_DATA", "CLAUDE_PLUGIN_DATA"]
+      },
+      "input_paths": {
+        "tool_name": "tool_name",
+        "tool_input": "tool_input",
+        "tool_response": "tool_response",
+        "session_id": "sessionId"
+      },
+      "output_shape": "hookSpecificOutput",
+      "sample_event": {
+        "hookEventName": "PostToolUse",
+        "hook_event_name": "PostToolUse",
+        "sessionId": "grok-session-1",
+        "workspaceRoot": "__PROJECT_DIR__",
+        "cwd": "__PROJECT_DIR__",
+        "tool_name": "search_replace",
+        "tool_input": {
+          "path": "__FILE_PATH__"
+        },
+        "tool_response": "replaced"
+      }
+    },
+    "portable-agent-plugin": {
+      "envelope_style": "portable_agent_plugin",
+      "hook_env_vars": {
+        "project_dir": [],
+        "plugin_data": ["PLUGIN_DATA"]
+      },
+      "input_paths": {
+        "tool_name": "tool_name",
+        "tool_input": "tool_input",
+        "tool_result": "tool_result",
+        "session_id": "session_id"
+      },
+      "output_shape": "additional_context",
+      "sample_event": {
+        "session_id": "portable-session-1",
+        "cwd": "__PROJECT_DIR__",
+        "tool_name": "write_file",
+        "tool_input": {
+          "path": "__FILE_PATH__"
+        },
+        "tool_result": "written"
+      }
+    }
+  }
+}
